@@ -91,13 +91,15 @@ end
         @test contours(m)[1] === inputs[1]
         @test contours(m)[2] !== inputs[2]
         @test !Base.mightalias(left.nodes, right.nodes)
-        @test !Base.mightalias(left.corners, right.corners)
         snapshot = snapshot_contours(m)
         timestep!(m, RK4Stepper(0.05, total_nodes(m)))
         y1, y2 = left.nodes[1][2], right.nodes[1][2]
         @test y1 > 0 > y2
         @test y1 ≈ -y2
         @test all(iszero(only(layer).nodes[1][2]) for layer in snapshot)
+        # mightalias can miss shared BitVector storage on older Julia releases.
+        right.corners[1] = true
+        @test !left.corners[1]
     end
     layers = (cs, cs)
     m = MultiLayerContourProblem(two_layer_kernel(), UnboundedDomain(), layers)

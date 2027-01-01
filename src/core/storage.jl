@@ -9,9 +9,12 @@ struct _DeviceContourStorage{S} <: _AbstractContourStorage
     data::S
 end
 # A reshape may give independent array objects the same backing memory.
-# Vectors and BitVectors each have one data ID. Empty vectors can share
-# a sentinel allocation, but only identical objects alias on resize.
-_contour_buffer_id(a) = isempty(a) ? objectid(a) : only(Base.dataids(a))
+# Empty vectors can share a sentinel allocation, but only identical objects
+# alias on resize.
+_contour_buffer_id(a::Vector) = isempty(a) ? objectid(a) : only(Base.dataids(a))
+# Before Julia 1.13, dataids identifies the BitVector wrapper even when
+# reshape shares its underlying storage. Track the shared chunk vector.
+_contour_buffer_id(flags::BitVector) = _contour_buffer_id(flags.chunks)
 
 # RK stages scatter into each contour in turn. A repeated buffer would make
 # the last writer move all of its aliases. Copy only the affected entries
