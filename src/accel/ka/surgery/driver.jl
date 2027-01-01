@@ -125,9 +125,9 @@ _materialize_rewrite_outputs(input::_UnflatContourInput,
 function _device_materialize_full_rewrite_outputs(input::_DeviceContourInput,
                                                   selected_pairs::_DevicePairList,
                                                   domain::AbstractDomain=UnboundedDomain(),
-                                                  dev::AbstractDevice=CPU())
+                                                  dev::AbstractDevice=CPU(); δ=Inf)
     flat = _as_flat(input, dev)
-    plan = _device_topology_rewrite_plan(flat, selected_pairs, domain, dev)
+    plan = _device_topology_rewrite_plan(flat, selected_pairs, domain, dev; δ)
     layout = _device_full_rewrite_output_layout(flat, plan, dev)
     return _materialize_rewrite_outputs(flat, plan, layout, dev)
 end
@@ -139,9 +139,9 @@ _device_materialize_full_rewrite_outputs(input::_DeviceContourInput,
 function _device_rewrite_contours(contours::Vector{<:PVContour},
                                   selected_pairs::_DevicePairList,
                                   domain::AbstractDomain=UnboundedDomain(),
-                                  dev::AbstractDevice=CPU())
+                                  dev::AbstractDevice=CPU(); δ=Inf)
     return _unpack_rewrite_outputs(
-        _device_materialize_full_rewrite_outputs(contours, selected_pairs, domain, dev))
+        _device_materialize_full_rewrite_outputs(contours, selected_pairs, domain, dev; δ))
 end
 _device_rewrite_contours(contours::Vector{<:PVContour}, selected_pairs::_DevicePairList,
                          dev::AbstractDevice) =
@@ -150,8 +150,8 @@ _device_rewrite_contours(contours::Vector{<:PVContour}, selected_pairs::_DeviceP
 function _device_rewrite_state!(state::DeviceContourState,
                                 selected_pairs::_DevicePairList,
                                 domain::AbstractDomain=UnboundedDomain(),
-                                dev::AbstractDevice=CPU())
-    outputs = _device_materialize_full_rewrite_outputs(state, selected_pairs, domain, dev)
+                                dev::AbstractDevice=CPU(); δ=Inf)
+    outputs = _device_materialize_full_rewrite_outputs(state, selected_pairs, domain, dev; δ)
     return _replace_device_state!(state, outputs, dev)
 end
 _device_rewrite_state!(state::DeviceContourState, selected_pairs::_DevicePairList,
@@ -160,8 +160,9 @@ _device_rewrite_state!(state::DeviceContourState, selected_pairs::_DevicePairLis
 
 function _device_remesh_state!(state::DeviceContourState{T},
                                params::SurgeryParams,
-                               dev::AbstractDevice=CPU()) where {T}
-    outputs = _device_remesh_outputs(state, params, dev)
+                               dev::AbstractDevice=CPU();
+                               domain::AbstractDomain=UnboundedDomain()) where {T}
+    outputs = _device_remesh_outputs(state, params, dev; domain)
     return _replace_device_state!(state, outputs, dev)
 end
 
@@ -180,10 +181,10 @@ const _DeviceReconnectTarget = Union{Vector{<:PVContour}, DeviceContourState}
 function _device_reconnect!(contours::Vector{<:PVContour},
                             close_pairs::_DevicePairList,
                             domain::AbstractDomain=UnboundedDomain(),
-                            dev::AbstractDevice=CPU())
+                            dev::AbstractDevice=CPU(); δ=Inf)
     selected_pairs = _device_select_reconnection_pair_buffer(contours, close_pairs, domain, dev)
     length(selected_pairs.ci) == 0 && return false
-    rewritten = _device_rewrite_contours(contours, selected_pairs, domain, dev)
+    rewritten = _device_rewrite_contours(contours, selected_pairs, domain, dev; δ)
     empty!(contours)
     append!(contours, rewritten)
     return true
@@ -192,10 +193,10 @@ end
 function _device_reconnect!(state::DeviceContourState,
                             close_pairs::_DevicePairList,
                             domain::AbstractDomain=UnboundedDomain(),
-                            dev::AbstractDevice=CPU())
+                            dev::AbstractDevice=CPU(); δ=Inf)
     selected_pairs = _device_select_reconnection_pair_buffer(state, close_pairs, domain, dev)
     length(selected_pairs.ci) == 0 && return false
-    _device_rewrite_state!(state, selected_pairs, domain, dev)
+    _device_rewrite_state!(state, selected_pairs, domain, dev; δ)
     return true
 end
 
@@ -209,7 +210,7 @@ function _device_reconnect_once!(target::_DeviceReconnectTarget, δ,
                                  dev::AbstractDevice=CPU())
     close_pairs = _device_admissible_close_segment_buffer(target, δ, domain, dev)
     length(close_pairs.ci) == 0 && return false
-    return _device_reconnect!(target, close_pairs, domain, dev)
+    return _device_reconnect!(target, close_pairs, domain, dev; δ)
 end
 
 function _unpack_rewrite_outputs(outputs::DeviceRewriteOutputs{T}) where {T}
@@ -252,7 +253,7 @@ function _device_surgery_reconnect_loop!(state::DeviceContourState{T},
         () -> _device_admissible_close_segment_buffer(state, params.δ, domain, dev),
         pairs -> length(pairs.ci),
         pairs -> begin
-            _device_reconnect!(state, pairs, domain, dev) || return false
+            _device_reconnect!(state, pairs, domain, dev; δ=params.δ) || return false
             _device_remove_filaments!(state, params, dev)
             cleanup_reconnect_artifacts!()
             _device_remove_filaments!(state, params, dev)
@@ -267,9 +268,10 @@ end
 
 function _device_remesh_contours_after_surgery!(state::DeviceContourState{T},
                                                 params::SurgeryParams,
+                                                domain::AbstractDomain,
                                                 dev::AbstractDevice) where {T}
-    _device_remesh_state!(state, params, dev)
-    _demote_obtuse_corners!(state, dev)
+    _device_remesh_state!(state, params, dev; domain)
+    _demote_obtuse_corners!(state, params.δ, domain, dev)
     return state
 end
 
@@ -349,12 +351,12 @@ function _device_surgery_pipeline!(state::DeviceContourState, params::SurgeryPar
     # device context, so it must be caught on the host before any launch.
     _check_finite_nodes(state.x, state.y, layer_label)
     _device_remove_filaments!(state, params, dev)
-    _demote_obtuse_corners!(state, dev)
-    _promote_high_curvature_corners!(state, params.δ, dev)
-    _device_remesh_contours_after_surgery!(state, params, dev)
+    _demote_obtuse_corners!(state, params.δ, domain, dev)
+    _promote_high_curvature_corners!(state, params.δ, params.μ, dev)
+    _device_remesh_contours_after_surgery!(state, params, domain, dev)
 
     cleanup_reconnect_artifacts!() =
-        _device_remesh_contours_after_surgery!(state, params, dev)
+        _device_remesh_contours_after_surgery!(state, params, domain, dev)
 
     reconnected = _device_surgery_reconnect_loop!(state, params, domain, dev,
                                                   cleanup_reconnect_artifacts!;

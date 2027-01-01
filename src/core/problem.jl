@@ -134,6 +134,8 @@ end
 
 """Advance the wrapped contour problem one step with the bundled stepper."""
 function timestep!(prob::Problem)
+    # External solvers may have remeshed the shared contour problem.
+    prob.stepper isa RK4Stepper && _ensure_stepper_buffers!(prob.contour_problem, prob.stepper)
     timestep!(prob.contour_problem, prob.stepper)
     return prob
 end

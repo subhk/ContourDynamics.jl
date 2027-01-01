@@ -5,14 +5,14 @@
 
 # Fourier part of a periodic mode's energy (by Parseval) and the real-space
 # cache for its contour pairs; unbounded modes have neither.
-@inline _modal_energy_split(::Nothing, mode_kernel, layers, to_modal, mode, ::Type{T}) where {T} =
+@inline _modal_energy_split(::Nothing, mode_kernel, domain, layers, to_modal, mode, ::Type{T}) where {T} =
     zero(T), nothing
 
-function _modal_energy_split(cache::EwaldCache{T}, mode_kernel, layers::NTuple{N},
+function _modal_energy_split(cache::EwaldCache{T}, mode_kernel, domain, layers::NTuple{N},
                              to_modal, mode::Int, ::Type{T}) where {N, T}
     groups = ((layers[layer], T(to_modal[mode, layer])) for layer in 1:N
-              if abs(to_modal[mode, layer]) >= eps(T))
-    fourier = _parseval_energy(_energy_far_coefficients(cache, mode_kernel), cache, groups)
+              if !iszero(to_modal[mode, layer]))
+    fourier = _parseval_energy(cache, mode_kernel, domain, groups)
     return fourier, _real_space_cache(cache)
 end
 
@@ -42,19 +42,19 @@ function _multilayer_mode_pair_energy(
     to_modal = prob.kernel.physical_to_modal
     layers = _host_contours(prob)
     result, cache = _modal_energy_split(_modal_energy_cache(prob.domain, mode_kernel),
-                                        mode_kernel, layers, to_modal, mode, T)
+                                        mode_kernel, prob.domain, layers, to_modal, mode, T)
 
     # The pair integrand is symmetric, so each unordered pair of (layer,
     # contour) sources is visited once and pairs of distinct contours count
     # twice, as in `@_valid_contour_pairs`.
     for source_layer in 1:N
         source_weight = to_modal[mode, source_layer]
-        abs(source_weight) < eps(T) && continue
+        iszero(source_weight) && continue
         for (si, source) in pairs(layers[source_layer])
             _valid_energy_contour(source) || continue
             for target_layer in source_layer:N
                 target_weight = to_modal[mode, target_layer]
-                abs(target_weight) < eps(T) && continue
+                iszero(target_weight) && continue
                 targets = layers[target_layer]
                 first_target = target_layer == source_layer ? si : firstindex(targets)
                 for ti in first_target:lastindex(targets)
@@ -64,7 +64,7 @@ function _multilayer_mode_pair_energy(
                     pair_energy = _modal_pair_energy(
                         source, target, mode_kernel, prob.domain, cache, partial)
                     result += mult * source_weight * target_weight *
-                              source.pv * target.pv * pair_energy
+                              _weighted_pair_energy(source.pv, target.pv, pair_energy)
                 end
             end
         end
@@ -75,12 +75,15 @@ end
 @inline _periodic_modal_zero_energy(::EulerKernel, to_modal, mode, layer_circulation, area) = zero(area)
 
 @inline function _periodic_modal_zero_energy(mode_kernel::QGKernel, to_modal, mode, layer_circulation, area)
-    circulation = sum(to_modal[mode, layer] * layer_circulation[layer]
-                      for layer in eachindex(layer_circulation))
+    # Every baroclinic row annihilates a common circulation. Subtract it
+    # before projecting, since the zero-mode energy amplifies errors by Ld².
+    layers = eachindex(layer_circulation)
+    pivot = argmax(layer -> abs(to_modal[mode, layer]), layers)
+    reference = layer_circulation[pivot]
+    circulation = sum(to_modal[mode, layer] * (layer_circulation[layer] - reference)
+                      for layer in layers)
 
-    kappa2 = inv(mode_kernel.Ld * mode_kernel.Ld)
-
-    return circulation * circulation / (2 * area * kappa2)
+    return _qg_zero_mode_energy(circulation, mode_kernel.Ld, area)
 end
 
 function _periodic_multilayer_mode_energy(mode_kernel, prob, mode, partial, layer_circulation, area)

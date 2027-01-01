@@ -39,39 +39,34 @@ julia --project=. -e 'using Pkg; Pkg.instantiate()'
 
 ## 2. Run the tests
 
-After the environment is instantiated:
-
-**From the shell:**
+Run the package tests from the repository root.
 
 ```bash
 julia --project=. -e 'using Pkg; Pkg.test()'
 ```
 
-For a shorter feedback loop, select a group:
+For a shorter feedback loop, pass one or more groups to `test/runtests.jl`.
 
 ```bash
 julia --project=. --threads=2 test/runtests.jl core
+julia --project=. test/runtests.jl surgery
 julia --project=. --threads=2 test/runtests.jl numerical device performance
 julia --project=. test/runtests.jl jld2
 julia --project=. test/runtests.jl hardware
 ```
 
-`core` covers types, ownership, stepping, geometry, and surgery. `numerical`
-contains analytical and independent Fourier/image-sum oracles. `device` runs KA
-kernels on CPU; `hardware` requires a functional CUDA device. `performance`
-contains allocation checks. Extension groups are `jld2`, `diffeq`, and `recorded`;
-`extensions` requests all three and fails if dependencies are missing. The
-periodic velocity regression baseline lives in `test/data/` and is regenerated
-by `test/gen_periodic_velocity_baseline.jl` only after an intentional change to
-the periodic numerics.
+`core` includes surgery. Use `surgery` alone for remeshing and reconnection
+changes. `numerical` checks analytical solutions, conservation and independent
+periodic references. Set `CONTOURDYNAMICS_EXTENDED_TESTS=true` for longer
+evolution tests and more mesh and softening values.
+`device` exercises KernelAbstractions on the CPU and
+`performance` checks allocations. `hardware` requires CUDA.jl and a working GPU.
 
-With no arguments (or `all`), the runner executes all CPU groups and installed
-extensions. Missing optional dependencies are reported as skips. An installed
-extension that fails to load, or any failing test, fails the run. CUDA hardware
-is opt-in. CI runs all CPU groups in one job per Julia version and tests the three extensions together.
-
-The test suite checks conservation invariants (circulation, energy, enstrophy)
-and validates surgery operations, so all tests should pass before opening a PR.
+With no arguments or `all`, the runner selects the CPU groups and available
+extensions. Only missing optional dependencies are skipped. Explicitly selecting
+`jld2`, `diffeq` or `recorded` requires that dependency in the active environment.
+`extensions` requires all three. The JLD2 tests also exercise video recording
+when CairoMakie is available. The newest Julia extension job installs it in CI.
 
 ## 3. Build the documentation
 

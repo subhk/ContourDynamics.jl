@@ -66,7 +66,7 @@ but the package does not identify them.
 | ``\mathbf{k}=(\pi p/L_x,\pi s/L_y)`` | Fourier wavevector, ``p,s\in\mathbb{Z}`` | `EwaldCache.kx`, `EwaldCache.ky` |
 | ``E_1(z)=\int_z^\infty e^{-t}/t\,dt`` | Exponential integral | `ContourDynamics._expint_e1` |
 | ``\operatorname{erf}``, ``\operatorname{erfc}`` | Error function and complementary error function | SQG Ewald splitting |
-| `n_fourier` | Maximum Fourier index retained in each direction | Ewald-cache keyword |
+| `n_fourier` | Maximum Fourier index retained along the shorter domain axis; the longer axis keeps ``\lceil n_{\text{fourier}}L_{\max}/L_{\min}\rceil`` | Ewald-cache keyword |
 | `n_images` | Maximum nearby image index retained in each direction | Ewald-cache keyword |
 
 ## Surgery and remeshing symbols

@@ -137,13 +137,27 @@ function wrap_nodes!(prob::MultiLayerContourProblem{N, K, PeriodicDomain{T}, T, 
     return prob
 end
 
-@inline function _run_callbacks(callbacks, prob, step::Int)
+@inline function _foreach_callback(f, callbacks)
     callbacks === nothing && return nothing
+    # A single callback may be passed bare instead of wrapped in a collection.
+    callbacks isa Function && return (f(callbacks); nothing)
     for cb in callbacks
-        cb(prob, step)
+        f(cb)
     end
     return nothing
 end
+
+# Recorders can validate a restart before any callback writes or the first
+# timestep mutates the state. This hook never emits a boundary sample.
+_prepare_callback!(cb, step::Int) = nothing
+@inline _invoke_callback(cb, prob, step::Int) = cb(prob, step)
+@inline _run_callbacks(callbacks, prob, step::Int) =
+    _foreach_callback(cb -> _invoke_callback(cb, prob, step), callbacks)
+
+# A single-pass iterator must yield the same recorders for validation and
+# execution. Reusable collections and bare functions need no copy.
+@inline _callback_batch(cs::Union{Nothing,Function,Tuple,NamedTuple,AbstractArray}) = cs
+@inline _callback_batch(cs) = collect(cs)
 
 # RK4 keeps no previous-step history, so post-surgery handling only needs to
 # synchronize its reusable buffers with the current topology.
@@ -168,6 +182,8 @@ end
             run_initial_callbacks=true)
 
 Main simulation loop: timestep → surgery (at interval) → callbacks.
+`callbacks` is a collection of functions `cb(prob, step)`, or a single such
+function.
 `step_offset` makes callback and surgery step numbers global across batched
 calls. Set `run_initial_callbacks=false` after the first batch so the boundary
 step is not emitted twice.
@@ -181,6 +197,10 @@ function evolve!(prob::Union{ContourProblem, MultiLayerContourProblem},
                  run_initial_callbacks::Bool=true)
     nsteps >= 0 || throw(ArgumentError("nsteps must be non-negative, got $nsteps"))
     step_offset >= 0 || throw(ArgumentError("step_offset must be non-negative, got $step_offset"))
+    nsteps <= typemax(Int) - step_offset || throw(ArgumentError(
+        "step_offset + nsteps must fit in an Int"))
+    callbacks = _callback_batch(callbacks)
+    _foreach_callback(cb -> _prepare_callback!(cb, step_offset), callbacks)
     run_initial_callbacks && _run_callbacks(callbacks, prob, step_offset)
     for local_step in 1:nsteps
         step = step_offset + local_step

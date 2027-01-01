@@ -40,16 +40,34 @@ function _insert_corner_flag(corners::BitVector, seg_idx::Int, flag::Bool=false)
     return new_corners
 end
 
-@inline function _segment_has_corner(c::PVContour, i::Int)
-    # A segment touching a fixed corner is temporarily protected from additional
-    # surgery so a fresh stitch is remeshed before being considered again.
-    n = nnodes(c)
-    return n > 0 && (c.corners[i] || c.corners[mod1(i + 1, n)])
+# Whether any node other than node `i` of contour `ci` lies at the same point
+# (within the stitch tolerance): the mark of a reconnection stitch, whose two
+# nodes are exact copies of each other.
+function _has_coincident_node(contours, ci::Int, i::Int, δ::T,
+                              periodic::Bool, Lx::T, Ly::T) where {T}
+    p = contours[ci].nodes[i]
+    tol = _flat_stitch_tolerance(p[1], p[2], δ)
+    tol2 = tol * tol
+    for (cj, c) in pairs(contours)
+        @inbounds for j in 1:nnodes(c)
+            (cj == ci && j == i) && continue
+            q = c.nodes[j]
+            _flat_within_tolerance(p[1] - q[1], p[2] - q[2], tol2,
+                                   periodic, Lx, Ly) && return true
+        end
+    end
+    return false
 end
 
-function _demote_obtuse_corners(c::PVContour{T}) where {T}
-    # Dritschel corners are temporary labels. Once local geometry has opened into
-    # an obtuse angle, the node can return to the ordinary remeshing population.
+# Dritschel corners are temporary labels. Once local geometry has opened into
+# an obtuse angle, the node can return to the ordinary remeshing population —
+# unless it is one of the two coincident nodes of a reconnection stitch. A
+# stitch keeps its label until its nodes separate (or one of them is removed),
+# because the label is what stops the stitch from being reconnected again
+# (`_flat_stitch_protected`).
+function _demote_obtuse_corners(contours, ci::Int, δ::T,
+                                periodic::Bool, Lx::T, Ly::T) where {T}
+    c = contours[ci]
     any(c.corners) || return c
 
     corners = copy(c.corners)
@@ -69,9 +87,10 @@ function _demote_obtuse_corners(c::PVContour{T}) where {T}
         l_prev = sqrt(v_prev[1]^2 + v_prev[2]^2)
         l_next = sqrt(v_next[1]^2 + v_next[2]^2)
 
-        (l_prev <= eps(T) || l_next <= eps(T)) && continue
+        _resolved_corner_angle(l_prev, l_next) || continue
 
-        if v_prev[1] * v_next[1] + v_prev[2] * v_next[2] < zero(T)
+        if v_prev[1] * v_next[1] + v_prev[2] * v_next[2] < zero(T) &&
+           !_has_coincident_node(contours, ci, i, δ, periodic, Lx, Ly)
             corners[i] = false
             changed = true
         end
@@ -80,13 +99,24 @@ function _demote_obtuse_corners(c::PVContour{T}) where {T}
     return changed ? PVContour(c.nodes, c.pv, c.wrap, corners) : c
 end
 
-function _promote_high_curvature_corners(c::PVContour{T}, δ) where {T}
+# One contour on its own (stitch partners are looked for on the same contour
+# only, with the rounding-level tolerance).
+_demote_obtuse_corners(c::PVContour{T}) where {T} =
+    _demote_obtuse_corners((c,), 1, zero(T), false, zero(T), zero(T))
+
+function _promote_high_curvature_corners(c::PVContour{T}, δ, μ=zero(T)) where {T}
     # If a bend is sharper than the surgical cutoff can represent and is acute,
     # label it as a corner so subsequent remeshing keeps it fixed instead of
     # smearing the cusp over neighbouring nodes.
+    #
+    # A closed contour below the remeshing resolution (perimeter under 4μ) is
+    # left unlabelled: every vertex of such a contour is "sharp" at this
+    # resolution, and a corner label would hand a small user vortex to the
+    # corner-debris rules of `remove_filaments!`.
     is_spanning(c) && return c
     n = nnodes(c)
     n < 3 && return c
+    _contour_perimeter(c) < T(4) * T(μ) && return c
 
     corners = copy(c.corners)
     κ = _signed_node_curvatures(c)
@@ -115,9 +145,10 @@ function _promote_high_curvature_corners(c::PVContour{T}, δ) where {T}
     return changed ? PVContour(c.nodes, c.pv, c.wrap, corners) : c
 end
 
-function _promote_high_curvature_corners!(contours::Vector{PVContour{T}}, δ) where {T}
+function _promote_high_curvature_corners!(contours::Vector{PVContour{T}}, δ,
+                                          μ=zero(T)) where {T}
     for i in eachindex(contours)
-        contours[i] = _promote_high_curvature_corners(contours[i], δ)
+        contours[i] = _promote_high_curvature_corners(contours[i], δ, μ)
     end
     return contours
 end

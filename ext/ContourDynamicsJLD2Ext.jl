@@ -101,34 +101,96 @@ snapshots from both runs.
 """
 function ContourDynamics.save_snapshot(filename::String,
                                        prob::Union{ContourProblem, MultiLayerContourProblem},
-                                       step::Int;
+                                       step::Integer;
                                        dt::Union{Nothing,Real}=nothing,
                                        diagnostics::Bool=true)
+    step = Int(step)
+    time = dt === nothing ? nothing : _elapsed_time(step, dt)
+    return _write_snapshot(filename, prob, step, time, diagnostics)
+end
+
+function _checked_time(t)
+    t isa Real && isfinite(t) && t >= 0 || throw(ArgumentError(
+        "snapshot time must be finite and non-negative, got $t"))
+    return t
+end
+
+function _elapsed_time(steps::Int, dt::Real)
+    ContourDynamics._require_positive("dt", dt)
+    # Keep integer arithmetic checked. With low-precision timesteps, form
+    # the product in at least Float64 so adjacent large steps stay distinct.
+    interval = dt isa Union{Float16,Float32} ? Float64(dt) : dt
+    return _checked_time(dt isa Integer ? Base.Checked.checked_mul(steps, dt) : steps * interval)
+end
+
+# Appending a new step is the hot path. Discard its unpublished group if
+# serialization fails. Replacing or removing old steps needs a stronger
+# guarantee: publish the replacement only after the whole file closes.
+function _commit_snapshot(write_group, filename, group, fresh)
+    exists = isfile(filename)
+    action = if !exists || iszero(filesize(filename))
+        :create
+    else
+        jldopen(filename, "a+") do f
+            if fresh
+                # Most run files contain only snapshots. Avoid copying all
+                # of them just to delete them before starting a new run.
+                return all(_is_step_group, keys(f)) ? :create : :replace
+            end
+            haskey(f, group) && return :replace
+            g = JLD2.Group(f, group)
+            try
+                write_group(g)
+            catch
+                delete!(f, group)
+                rethrow()
+            end
+            return :appended
+        end
+    end
+    action === :appended && return nothing
+
+    target = exists || islink(filename) ? realpath(filename) : abspath(filename)
+    mktempdir(dirname(target)) do dir
+        tmp = joinpath(dir, "snapshot.jld2")
+        action === :replace && cp(target, tmp)
+        jldopen(tmp, "a+") do f
+            if fresh
+                for key in collect(keys(f))
+                    _is_step_group(key) && delete!(f, key)
+                end
+            elseif action === :replace
+                delete!(f, group)
+            end
+            write_group(JLD2.Group(f, group))
+        end
+        exists && chmod(tmp, filemode(target) & 0o777)
+        Base.Filesystem.rename(tmp, target)
+    end
+    return nothing
+end
+
+function _write_snapshot(filename, prob, step::Int, time, diagnostics; fresh=false)
+    step >= 0 || throw(ArgumentError("snapshot step must be non-negative, got $step"))
+    time === nothing || _checked_time(time)
+    K, D = typeof(prob.kernel), typeof(prob.domain)
+    hasmethod(_save_metadata!, Tuple{JLD2.Group,K,D}) ||
+        throw(ArgumentError("No JLD2 serializer for kernel $K"))
+    hasmethod(_save_domain!, Tuple{JLD2.Group,D}) ||
+        throw(ArgumentError("No JLD2 serializer for domain $D"))
     group = "step_" * lpad(step, 6, '0')
     snapshot = _snapshot(prob)
 
-    jldopen(filename, "a+") do f
-        if haskey(f, group)
-            delete!(f, group)
-        end
-        g = JLD2.Group(f, group)
-
+    _commit_snapshot(filename, group, fresh) do g
         g["step"] = step
         _save_layer_count!(g, prob)
-        if dt !== nothing
-            g["time"] = step * dt
-        end
-        # Save kernel/domain metadata before contour data so readers can rebuild
-        # the right problem type even if loading stops early.
+        time === nothing || (g["time"] = time)
         mg = JLD2.Group(g, "metadata")
         _save_metadata!(mg, prob.kernel, prob.domain)
         mg["coordinate_zero"] = zero(ContourDynamics._problem_float_type(prob))
-
         _save_snapshot_contours!(g, prob, snapshot)
-
         diagnostics && _save_diagnostics!(JLD2.Group(g, "diagnostics"), prob)
     end
-
     return nothing
 end
 
@@ -163,8 +225,11 @@ end
 
 # Forwarder so the high-level `Problem` wrapper works directly with snapshots.
 ContourDynamics.save_snapshot(filename::String, prob::ContourDynamics.Problem,
-                              step::Int; kwargs...) =
+                              step::Integer; kwargs...) =
     ContourDynamics.save_snapshot(filename, prob.contour_problem, step; kwargs...)
+
+_write_snapshot(filename, prob::ContourDynamics.Problem, step::Int, time, diagnostics; kwargs...) =
+    _write_snapshot(filename, prob.contour_problem, step, time, diagnostics; kwargs...)
 
 """
     load_snapshot(filename, step) -> NamedTuple
@@ -276,7 +341,7 @@ Load all snapshots from a JLD2 file, sorted by step number.
 function ContourDynamics.load_simulation(filename::String)
     snapshots = NamedTuple[]
     jldopen(filename, "r") do f
-        step_keys = sort(filter(k -> startswith(k, "step_"), keys(f));
+        step_keys = sort(filter(_is_step_group, keys(f));
                          by = k -> parse(Int, k[6:end]))
         for key in step_keys
             step = parse(Int, key[6:end])
@@ -388,6 +453,73 @@ function _metadata_float_type(mg)
     return Float64
 end
 
+mutable struct _SnapshotRecorder{D} <: Function
+    filename::String
+    interval::Int
+    dt::D
+    diagnostics::Bool
+    append::Bool
+    started::Bool
+    last_step::Union{Nothing,Int}
+    origin::Union{Nothing,Tuple{Int,Real}}
+end
+
+function _check_append(r::_SnapshotRecorder, step)
+    if r.append && r.last_step !== nothing && step < r.last_step
+        throw(ArgumentError(
+            "Cannot append step $step before the latest snapshot at step $(r.last_step). " *
+            "Continue from that checkpoint or record the new branch in a different file."))
+    end
+end
+
+function _snapshot_time(r::_SnapshotRecorder, step)
+    anchor = r.origin
+    anchor !== nothing && step == first(anchor) && return last(anchor)
+    r.dt === nothing && return nothing
+    anchor === nothing && return _elapsed_time(step, r.dt)
+    elapsed = _elapsed_time(step - first(anchor), r.dt)
+    t = last(anchor)
+    return _checked_time(t isa Integer && elapsed isa Integer ?
+                         Base.Checked.checked_add(t, elapsed) : t + elapsed)
+end
+
+function ContourDynamics._prepare_callback!(r::_SnapshotRecorder, step::Int)
+    step >= 0 || throw(ArgumentError("snapshot step must be non-negative, got $step"))
+    r.append || return nothing
+    # Refresh on every batch in case another recorder has extended the file.
+    # Keep the same time origin across this recorder's own writes.
+    latest = _last_snapshot(r.filename; timed=r.dt !== nothing)
+    if latest === nothing
+        r.last_step = r.origin = nothing
+    elseif !r.started || r.last_step != latest.step ||
+           !isequal(_snapshot_time(r, latest.step), latest.time)
+        r.last_step = latest.step
+        r.origin = latest.time === nothing ? nothing : (latest.step, latest.time)
+    end
+    r.started = true
+    _check_append(r, step)
+end
+
+# A validated evolve! batch advances monotonically. Avoid opening the
+# file on intervening steps when the recorder is supplied directly.
+function ContourDynamics._invoke_callback(r::_SnapshotRecorder, prob, step::Int)
+    step % r.interval == 0 && r(prob, step)
+    return nothing
+end
+
+function (r::_SnapshotRecorder)(prob, step)
+    # Direct and wrapped calls may bypass the batch hook. Another writer
+    # can advance the file or change the time origin between any two calls.
+    step = Int(step)
+    ContourDynamics._prepare_callback!(r, step)
+    step % r.interval == 0 || return nothing
+    fresh = !r.started || (r.last_step !== nothing && step < r.last_step)
+    _write_snapshot(r.filename, prob, step, _snapshot_time(r, step), r.diagnostics; fresh)
+    r.started = true
+    r.last_step = step
+    return nothing
+end
+
 """
     jld2_recorder(filename; save_every=nothing, save_dt=nothing, dt=nothing, diagnostics=true, append=false)
 
@@ -398,11 +530,22 @@ Specify either:
 - `save_dt` + `dt` — save every `save_dt` time units (requires the stepper's `dt`)
 
 A run starts afresh: before its first snapshot, and whenever a snapshot step
-does not advance past the previous one (the recorder is reused for a rerun),
-the `step_*` groups already in the file are deleted, so
-[`load_simulation`](@ref) never mixes two runs. Other groups are kept. Pass
-`append=true` to continue a run already recorded in the file instead, for
-example after restarting from a checkpoint with `step_offset`.
+is lower than the previous one (the recorder is reused for a rerun),
+the `step_NNNNNN` groups already in the file are deleted, so
+[`load_simulation`](@ref) never mixes two runs. Other groups are kept. A
+repeated step — the boundary step re-emitted when the same recorder is passed
+to a batched `evolve!(...; step_offset)` continuation — only replaces that one
+snapshot. Pass
+`append=true` to continue a run already recorded in the file, for example
+after restarting from its latest checkpoint with `step_offset`. In append
+mode, a step earlier than the latest saved step raises an `ArgumentError`
+before any snapshots are changed. `evolve!` checks `step_offset` even when
+`run_initial_callbacks=false`. Use a new file to branch from an older
+checkpoint. When the latest checkpoint has a timestamp, new times are
+measured from it using the resumed run's `dt`. Omitting `dt` leaves new
+snapshots untimed and preserves the checkpoint's own timestamp. If an
+untimed checkpoint follows a timed one, the elapsed time is unknown.
+In that case, continue without `dt` or start a separate file.
 
 # Example
 
@@ -453,34 +596,39 @@ function ContourDynamics.jld2_recorder(filename::String;
         steps
     end
 
-    step_dt = dt  # capture for closure
-    started = Ref(append)
-    last_step = Ref{Union{Nothing,Int}}(nothing)
-
-    return function(prob, step)
-        if step % interval == 0
-            previous = last_step[]
-            if !started[] || (previous !== nothing && step <= previous)
-                _clear_step_groups!(filename)
-                started[] = true
-            end
-            ContourDynamics.save_snapshot(filename, prob, step;
-                                          dt=step_dt, diagnostics=diagnostics)
-            last_step[] = step
-        end
-    end
+    return _SnapshotRecorder(filename, interval, dt, diagnostics, append, false, nothing, nothing)
 end
 
-# Delete every `step_*` group so a new run does not interleave with snapshots
-# left by an earlier one. Other groups in the file are left untouched.
-function _clear_step_groups!(filename::String)
-    isfile(filename) || return nothing
-    jldopen(filename, "a+") do f
-        for key in collect(keys(f))
-            startswith(key, "step_") && delete!(f, key)
+# Snapshot groups are named `step_` followed by digits only. Other top-level
+# keys that merely share the prefix (user data such as `step_size`) are not
+# snapshots and must be neither parsed nor deleted.
+_is_step_group(key) = occursin(r"^step_\d+$", key)
+
+function _last_snapshot(filename::String; timed::Bool)
+    isfile(filename) && !iszero(filesize(filename)) || return nothing
+    return jldopen(filename, "r") do f
+        latest = nothing
+        group = ""
+        for key in keys(f)
+            _is_step_group(key) || continue
+            step = parse(Int, key[6:end])
+            if latest === nothing || step > latest
+                latest, group = step, key
+            end
         end
+        latest === nothing && return nothing
+        g = f[group]
+        time = haskey(g, "time") ? _checked_time(g["time"]) : nothing
+        # A wholly untimed file can adopt step * dt. Once the file has a
+        # clock, doing that after a gap could move time backwards.
+        if timed && time === nothing &&
+           any(key -> _is_step_group(key) && haskey(f[key], "time"), keys(f))
+            throw(ArgumentError(
+                "The latest checkpoint has no time, but earlier snapshots do. " *
+                "Continue without dt or record the new run in a separate file."))
+        end
+        return (step=latest, time=time)
     end
-    return nothing
 end
 
 end # module

@@ -45,6 +45,8 @@ include("accel/ka/surgery/driver.jl")
 
 # Diagnostics.
 include("diagnostics/geometry.jl")
+include("diagnostics/panel_quadrature.jl")
+include("diagnostics/qg_quadrature.jl")
 include("diagnostics/ka_energy.jl")
 include("diagnostics/unbounded/single_layer.jl")
 include("diagnostics/periodic/common.jl")
@@ -146,9 +148,10 @@ JLD2 extension.
 function load_snapshot end
 
 """
-    jld2_recorder(filename; save_every=nothing, save_dt=nothing, dt=nothing, diagnostics=true)
+    jld2_recorder(filename; save_every=nothing, save_dt=nothing, dt=nothing, diagnostics=true, append=false)
 
 Create an `evolve!` callback that periodically writes JLD2 snapshots.
+Use `append=true` to continue at or after the latest saved step.
 Implemented by the JLD2 extension.
 """
 function jld2_recorder end
@@ -173,6 +176,29 @@ and surgery state are not persisted, so the returned object is a
 stepper/`SurgeryParams` to continue a run. Implemented by the JLD2 extension.
 """
 function load_problem end
+
+# Which optional package provides each extension stub, for the MethodError hint
+# shown when a stub is called before its package is loaded.
+const _EXTENSION_PROVIDERS = (
+    flatten_nodes = "OrdinaryDiffEq", unflatten_nodes! = "OrdinaryDiffEq",
+    to_ode_problem = "OrdinaryDiffEq",
+    record_evolution = "Makie (e.g. CairoMakie or GLMakie)",
+    recorded_diagnostics = "RecordedArrays",
+    save_snapshot = "JLD2", load_snapshot = "JLD2", jld2_recorder = "JLD2",
+    load_simulation = "JLD2", load_problem = "JLD2",
+)
+
+function __init__()
+    Base.Experimental.register_error_hint(MethodError) do io, exc, argtypes, kwargs
+        f = exc.f
+        f isa Function && parentmodule(f) === ContourDynamics || return
+        name = nameof(f)
+        haskey(_EXTENSION_PROVIDERS, name) && isempty(methods(f)) || return
+        print(io, "\n`", name, "` is provided by a package extension: load ",
+              getproperty(_EXTENSION_PROVIDERS, name), " first (`using ...`).")
+    end
+    return nothing
+end
 
 export flatten_nodes, unflatten_nodes!, to_ode_problem, record_evolution
 export recorded_diagnostics

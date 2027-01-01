@@ -78,9 +78,12 @@ constructor verifies that they equal ``1/\sqrt{|\lambda_m|}`` for the nonzero
 eigenvalues of `coupling`; the approximately zero eigenvalue is the barotropic
 Euler mode.
 
-The constructor rejects matrices that do not annihilate the uniform mode and
-rejects positive coupling eigenvalues: the screened ``K_0`` inversion used by
-nonbarotropic modes requires a negative-semidefinite stretching operator. Mode
+The constructor checks each row sum against the size of the entries in that
+row. This keeps strongly coupled layers from masking errors in a weakly
+coupled layer. It also verifies that the depth-weighted uniform vector has
+negligible projection onto each resolved baroclinic mode, allowing for
+eigensolver roundoff. The screened ``K_0`` inversion used by nonbarotropic
+modes requires a negative-semidefinite stretching operator. Mode
 classification uses the same scale-aware eigenvalue tolerance during
 construction, velocity evaluation, and diagnostics.
 

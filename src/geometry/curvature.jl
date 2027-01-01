@@ -5,14 +5,17 @@
 # not suppress curvature. Shared by contour, fixed-corner path, and KA code.
 @inline function _local_signed_curvature(ax::T, ay::T, bx::T, by::T,
                                          cx::T, cy::T) where {T}
-    scale = max(abs(ax), abs(ay), abs(bx), abs(by), abs(cx), abs(cy))
-    iszero(scale) && return zero(T)
+    extent = max(abs(ax), abs(ay), abs(bx), abs(by), abs(cx), abs(cy))
+    iszero(extent) && return zero(T)
+    # Rescale by a power of two. Dividing the chords by an arbitrary
+    # extent can give exactly collinear vertices a spurious curvature.
+    scale = eps(extent) / eps(T)
     ax /= scale; ay /= scale
     bx /= scale; by /= scale
     cx /= scale; cy /= scale
     denom = sqrt(ax * ax + ay * ay) * sqrt(bx * bx + by * by) *
             sqrt(cx * cx + cy * cy)
-    denom <= eps(T) && return zero(T)
+    denom <= eps(T) * (extent / scale)^3 && return zero(T)
     return (T(2) * (ax * by - ay * bx) / denom) / scale
 end
 

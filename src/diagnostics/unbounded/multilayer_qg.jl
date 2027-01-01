@@ -1,6 +1,8 @@
 # Unbounded-domain multi-layer QG energy diagnostics.
 
 function energy(prob::MultiLayerContourProblem{N, K, UnboundedDomain, T}) where {N, K, T}
+    (T === Float32 || _may_share_energy_mesh(_host_contours(prob))) &&
+        return _packed_multilayer_energy(prob)
     kernel = prob.kernel
     E = zero(T)
     partial = zeros(T, maximum(

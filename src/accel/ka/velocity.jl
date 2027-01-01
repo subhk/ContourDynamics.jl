@@ -49,7 +49,7 @@ function _ka_periodic_euler_velocity!(vel_x, vel_y, target_x, target_y, seg::Seg
                                       domain::PeriodicDomain{T}, cache::EwaldCache{T},
                                       dev::AbstractDevice, far=nothing) where {T}
     return _launch_ka_segment_kernel!(_periodic_euler_velocity_ka!,
-                                      vel_x, vel_y, target_x, target_y, seg, dev,
+                                      vel_x, vel_y, target_x, target_y, seg, dev, seg.wrap,
                                       cache.α, domain.Lx, domain.Ly, cache.n_images,
                                       cache.dkx, cache.dky, _device_far_field(far, dev, T).empty)
 end
@@ -64,7 +64,7 @@ function _ka_periodic_qg_correction!(vel_x, vel_y, target_x, target_y, seg::Segm
                                      domain::PeriodicDomain{T}, cache::EwaldCache{T},
                                      Ld::T, dev::AbstractDevice, far=nothing) where {T}
     return _launch_ka_segment_kernel!(_periodic_qg_correction_ka!,
-                                      vel_x, vel_y, target_x, target_y, seg, dev,
+                                      vel_x, vel_y, target_x, target_y, seg, dev, seg.wrap,
                                       Ld, cache.α, domain.Lx, domain.Ly, cache.n_images,
                                       cache.dkx, cache.dky, _device_far_field(far, dev, T).empty)
 end
@@ -78,7 +78,7 @@ function _ka_periodic_qg_direct_velocity!(vel_x, vel_y, target_x, target_y, seg:
                                           domain::PeriodicDomain{T}, Ld::T,
                                           dev::AbstractDevice) where {T}
     return _launch_ka_segment_kernel!(_periodic_qg_direct_velocity_ka!,
-                                      vel_x, vel_y, target_x, target_y, seg, dev,
+                                      vel_x, vel_y, target_x, target_y, seg, dev, seg.wrap,
                                       Ld, domain.Lx, domain.Ly)
 end
 
@@ -93,38 +93,40 @@ function _ka_periodic_sqg_velocity!(vel_x, vel_y, target_x, target_y, seg::Segme
                                     domain::PeriodicDomain{T}, cache::EwaldCache{T},
                                     δ::T, dev::AbstractDevice, far=nothing) where {T}
     return _launch_ka_segment_kernel!(_periodic_sqg_velocity_ka!,
-                                      vel_x, vel_y, target_x, target_y, seg, dev,
+                                      vel_x, vel_y, target_x, target_y, seg, dev, seg.wrap,
                                       cache.α, δ, domain.Lx, domain.Ly, cache.n_images,
                                       cache.dkx, cache.dky, _device_far_field(far, dev, T).empty)
 end
 
 """
-    _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg, kernel, cache, dev, far)
+    _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg, kernel, domain, cache, dev, far)
 
 Add the Fourier part of the periodic Ewald velocity: build the structure factor
 of all segments, then sum it over the modes at every target (see
 velocity/periodic/far_field.jl).
 """
 function _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg::SegmentData,
-                              kernel::AbstractKernel, cache::EwaldCache{T},
-                              dev::AbstractDevice, far::_DeviceFarField{T}) where {T}
+                              kernel::AbstractKernel, domain::PeriodicDomain{T},
+                              cache::EwaldCache{T}, dev::AbstractDevice,
+                              far::_DeviceFarField{T}) where {T}
     n_seg = length(seg.ax)
     n_targets = length(target_x)
     coeff = _prepare_device_far_field!(far, cache, kernel, 5 * n_seg, dev)
-    K = length(cache.kx) ÷ 2
+    Kx, Ky = _ewald_mode_counts(cache)
     if n_seg > 0
         @_ka_launch dev n_seg _ewald_sources_ka!(
             far.src_x, far.src_y, far.src_wx, far.src_wy,
-            seg.ax, seg.ay, seg.bx, seg.by, seg.pv, seg.ka, seg.kb, n_seg)
+            seg.ax, seg.ay, seg.bx, seg.by, seg.pv, seg.ka, seg.kb, seg.wrap,
+            domain.Lx, domain.Ly, n_seg)
     end
-    @_ka_launch dev (2K + 1) * (K + 1) _ewald_structure_factor_ka!(
+    @_ka_launch dev (2Kx + 1) * (Ky + 1) _ewald_structure_factor_ka!(
         far.s_re_x, far.s_im_x, far.s_re_y, far.s_im_y,
         far.src_x, far.src_y, far.src_wx, far.src_wy,
-        cache.dkx, cache.dky, K, 5 * n_seg)
+        cache.dkx, cache.dky, Kx, Ky)
     n_targets > 0 && @_ka_launch dev n_targets _ewald_far_field_ka!(
         vel_x, vel_y, target_x, target_y, coeff,
         far.s_re_x, far.s_im_x, far.s_re_y, far.s_im_y,
-        cache.dkx, cache.dky, K, n_targets)
+        cache.dkx, cache.dky, Kx, Ky, domain.Lx, domain.Ly, n_targets)
     return nothing
 end
 
@@ -160,7 +162,7 @@ end
     cache = _ka_periodic_cache(domain, kernel)
     far = _device_far_field(ws, dev, T)
     _ka_periodic_euler_velocity!(vel_x, vel_y, target_x, target_y, seg, domain, cache, dev, far)
-    _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg, kernel, cache, dev, far)
+    _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg, kernel, domain, cache, dev, far)
 end
 
 @inline function _ka_apply_velocity!(vel_x, vel_y, target_x, target_y, seg::SegmentData,
@@ -174,7 +176,7 @@ end
     _ka_periodic_euler_velocity!(vel_x, vel_y, target_x, target_y, seg, domain, cache, dev, far)
     _ka_periodic_qg_correction!(vel_x, vel_y, target_x, target_y, seg, domain, cache,
                                 kernel.Ld, dev, far)
-    _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg, kernel, cache, dev, far)
+    _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg, kernel, domain, cache, dev, far)
 end
 
 @inline function _ka_apply_velocity!(vel_x, vel_y, target_x, target_y, seg::SegmentData,
@@ -182,18 +184,18 @@ end
                                      dev::AbstractDevice, ws=nothing) where {T}
     cache = _ka_periodic_cache(domain, kernel)
     far = _device_far_field(ws, dev, T)
-    _ka_periodic_sqg_velocity!(vel_x, vel_y, target_x, target_y, seg, domain, cache,
-                               kernel.δ, dev, far)
-    _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg, kernel, cache, dev, far)
+    if _sqg_fourier_only(kernel, domain, cache)
+        fill!(vel_x, zero(T))
+        fill!(vel_y, zero(T))
+    else
+        _ka_periodic_sqg_velocity!(vel_x, vel_y, target_x, target_y, seg, domain, cache,
+                                   kernel.δ, dev, far)
+    end
+    _ka_ewald_far_field!(vel_x, vel_y, target_x, target_y, seg, kernel, domain, cache, dev, far)
 end
 
-"""
-    _ka_velocity_ws!(ws::_GPUWorkspace, prob::ContourProblem, dev::AbstractDevice)
-
-KernelAbstractions-based velocity evaluation using pre-allocated workspace
-buffers. This supports both CPU and GPU backends through the same packing and
-launch path for the kernels that already have flat direct evaluators.
-"""
+# Throws if the workspace was allocated for a different node count than the
+# problem now has (surgery changed it); the caller must rebuild the workspace.
 @inline function _check_workspace_size(ws::_GPUWorkspace, prob::ContourProblem)
     N = total_nodes(prob)
     N == ws.n || throw(DimensionMismatch(
@@ -204,7 +206,7 @@ end
 
 @inline function _pack_workspace!(ws::_GPUWorkspace, prob::ContourProblem)
     _fill_segment_bufs!(ws.cpu_ax, ws.cpu_ay, ws.cpu_bx, ws.cpu_by, ws.cpu_pv,
-                        ws.cpu_ka, ws.cpu_kb, prob)
+                        ws.cpu_ka, ws.cpu_kb, ws.cpu_wrap, prob)
     _fill_target_bufs!(ws.cpu_tx, ws.cpu_ty, prob)
 
     copyto!(ws.dev_ax, ws.cpu_ax)
@@ -214,11 +216,12 @@ end
     copyto!(ws.dev_pv, ws.cpu_pv)
     copyto!(ws.dev_ka, ws.cpu_ka)
     copyto!(ws.dev_kb, ws.cpu_kb)
+    copyto!(ws.dev_wrap, ws.cpu_wrap)
     copyto!(ws.dev_tx, ws.cpu_tx)
     copyto!(ws.dev_ty, ws.cpu_ty)
 
     return SegmentData(ws.dev_ax, ws.dev_ay, ws.dev_bx, ws.dev_by, ws.dev_pv,
-                       ws.dev_ka, ws.dev_kb)
+                       ws.dev_ka, ws.dev_kb, ws.dev_wrap)
 end
 
 @inline function _copy_workspace_velocity!(ws::_GPUWorkspace)
@@ -248,6 +251,13 @@ end
                         seg, prob.kernel, prob.domain, dev, ws)
 end
 
+"""
+    _ka_velocity_ws!(ws::_GPUWorkspace, prob::ContourProblem, dev::AbstractDevice)
+
+KernelAbstractions-based velocity evaluation using pre-allocated workspace
+buffers. This supports both CPU and GPU backends through the same packing and
+launch path for the kernels that already have flat direct evaluators.
+"""
 function _ka_velocity_ws!(ws::_GPUWorkspace{T},
                           prob::ContourProblem{<:Union{EulerKernel,QGKernel,SQGKernel},<:AbstractDomain,T},
                           dev::AbstractDevice) where {T}
@@ -273,7 +283,7 @@ function _copy_velocity_output!(vel::AbstractVector{SVector{2,T}}, vel_x, vel_y,
 end
 
 # Reused workspace for the device-resident velocity path. Reusing one workspace
-# across RK stages avoids reallocating the 7 segment buffers + 2 velocity
+# across RK stages avoids reallocating the segment and velocity
 # buffers every evaluation (4×/RK4 step), and — by passing the workspace to
 # `_ka_apply_velocity!` — keeps the periodic far-field buffers on-device across
 # stages instead of reallocating them each call.
@@ -348,7 +358,7 @@ end
 # Split host or device points into flat device target buffers plus zeroed
 # device velocity buffers of the same length.
 function _ka_point_targets(points::AbstractVector{SVector{2,T}},
-                           dev::AbstractDevice) where {T}
+                           dev::AbstractDevice, ::Type{W}=T) where {T,W}
     host = to_cpu(points)
     M = length(host)
     tx = Vector{T}(undef, M)
@@ -359,7 +369,7 @@ function _ka_point_targets(points::AbstractVector{SVector{2,T}},
         ty[i] = p[2]
     end
     return (to_device(dev, tx), to_device(dev, ty),
-            device_zeros(dev, T, M), device_zeros(dev, T, M))
+            device_zeros(dev, W, M), device_zeros(dev, W, M))
 end
 
 function _ka_points_result(vel_x, vel_y, ::Type{T}, M::Int) where {T}
@@ -469,13 +479,13 @@ function _pack_multilayer_mode_segments!(
         @_ka_launch dev n_layer _state_segment_data_kernel!(
             view(ws.ax, range), view(ws.ay, range),
             view(ws.bx, range), view(ws.by, range), view(ws.pv, range),
-            view(ws.ka, range), view(ws.kb, range),
+            view(ws.ka, range), view(ws.kb, range), view(ws.wrap, range),
             state.x, state.y, state.pv, state.wrapx, state.wrapy,
             state.offsets, state.lengths, state.corners,
             state.contour_of_node, state.local_index,
-            T(to_modal[mode, layer]), n_layer)
+            eltype(ws.pv)(to_modal[mode, layer]), n_layer)
     end
-    return SegmentData(ws.ax, ws.ay, ws.bx, ws.by, ws.pv, ws.ka, ws.kb)
+    return SegmentData(ws.ax, ws.ay, ws.bx, ws.by, ws.pv, ws.ka, ws.kb, ws.wrap)
 end
 
 @inline function _ka_apply_modal_velocity!(
@@ -495,7 +505,7 @@ proportional to the node count.
 """
 function _ka_multilayer_velocity_to_host!(vel::NTuple{N,Vector{SVector{2,T}}},
                                           states::NTuple{N,<:DeviceContourState},
-                                          kernel::MultiLayerQGKernel{N},
+                                          kernel::MultiLayerQGKernel{N,<:Any,T},
                                           domain::AbstractDomain,
                                           dev::AbstractDevice; workspace::ExecutionWorkspace{T}=_default_execution_workspace(T)) where {N,T}
     ranges = _layer_state_ranges(states)
@@ -540,8 +550,7 @@ function _multilayer_velocity_with_ws!(vel::AbstractVector{SVector{2,T}},
                                        domain::AbstractDomain, dev::AbstractDevice,
                                        ranges, total::Int) where {N, T}
     evals = kernel.eigenvalues
-    to_physical = kernel.modal_to_physical
-    to_modal = kernel.physical_to_modal
+    to_physical, to_modal = _velocity_transforms(kernel)
 
     tx, ty = ws.tx, ws.ty
     mode_vx, mode_vy = ws.mode_vx, ws.mode_vy
@@ -569,13 +578,13 @@ function _multilayer_velocity_with_ws!(vel::AbstractVector{SVector{2,T}},
 
         for ℓ in 1:N
             w = to_physical[ℓ, m]
-            abs(w) < eps(T) && continue
+            iszero(w) && continue
             r = ranges[ℓ]
             isempty(r) && continue
             n_l = length(r)
             @_ka_launch dev n_l _modal_accumulate_ka!(
                 view(vel_x, r), view(vel_y, r), view(mode_vx, r), view(mode_vy, r),
-                T(w), n_l)
+                w, n_l)
         end
     end
 
@@ -588,7 +597,7 @@ end
                                           to_physical, nlayers, npoints)
     idx = @index(Global)
     if idx <= nlayers * npoints
-        T = eltype(out_x)
+        T = eltype(mode_x)
         layer = (idx - 1) ÷ npoints + 1
         i = (idx - 1) % npoints + 1
         vx = zero(T)
@@ -613,10 +622,11 @@ function _ka_multilayer_velocity_at_states(
     ranges = _layer_state_ranges(states)
     total = sum(length, ranges)
     ws = _get_multilayer_workspace(dev, T, total; workspace=workspace)
-    target_x, target_y, point_x, point_y = _ka_point_targets(points, dev)
-    mode_x = device_zeros(dev, T, N * M)
-    mode_y = device_zeros(dev, T, N * M)
-    to_modal = kernel.physical_to_modal
+    W = _velocity_sum_type(T)
+    target_x, target_y, point_x, point_y = _ka_point_targets(points, dev, W)
+    mode_x = device_zeros(dev, W, N * M)
+    mode_y = device_zeros(dev, W, N * M)
+    to_physical, to_modal = _velocity_transforms(kernel)
 
     for mode in 1:N
         segments = _pack_multilayer_mode_segments!(
@@ -633,7 +643,7 @@ function _ka_multilayer_velocity_at_states(
     out_x = device_zeros(dev, T, N * M)
     out_y = device_zeros(dev, T, N * M)
     @_ka_launch dev N * M _project_point_modes_ka!(
-        out_x, out_y, mode_x, mode_y, kernel.modal_to_physical, N, M)
+        out_x, out_y, mode_x, mode_y, to_physical, N, M)
     host_x = to_cpu(out_x)
     host_y = to_cpu(out_y)
     return [ntuple(layer -> SVector{2,T}(host_x[(layer - 1) * M + i],
@@ -655,13 +665,15 @@ end
 # reference staircase is packed once on the host (with signed node curvatures)
 # with NEGATED pv into the tail of the buffers, so one periodic-QG launch over
 # the concatenated segments yields `current - reference` directly; the analytic
-# sawtooth zonal term is then added per target. Task-local like the other
-# velocity workspaces.
-mutable struct _BetaPlaneWorkspace{T, DA<:AbstractVector{T}}
+# sawtooth zonal term is then added per target. Owned by the caller's
+# ExecutionWorkspace, like the other velocity workspaces.
+mutable struct _BetaPlaneWorkspace{T, DA<:AbstractVector{T}, VDA<:AbstractVector{SVector{2,T}}}
     ax::DA; ay::DA; bx::DA; by::DA; pv::DA; ka::DA; kb::DA
+    wrap::VDA
     live_n::Int
     ref_n::Int
-    last_reference::Union{Nothing, Vector{PVContour{T}}}
+    last_reference::Vector{PVContour{T}}
+    domain::PeriodicDomain{T}
 end
 
 const _BETA_WS_KEY = :contourdynamics_beta_plane_velocity_workspace
@@ -672,6 +684,7 @@ function _pack_reference_segments(contours::Vector{PVContour{T}}) where {T}
     bx = Vector{T}(undef, n); by = Vector{T}(undef, n)
     pv = Vector{T}(undef, n)
     ka = Vector{T}(undef, n); kb = Vector{T}(undef, n)
+    wrap = Vector{SVector{2,T}}(undef, n)
     curvatures = _prepare_curvature_buffers!(Vector{Vector{T}}(), contours)
     idx = 1
     @inbounds for (ci, c) in pairs(contours)
@@ -680,7 +693,8 @@ function _pack_reference_segments(contours::Vector{PVContour{T}}) where {T}
         κ = curvatures[ci]
         for j in 1:nc
             a = c.nodes[j]
-            b = next_node(c, j)
+            b = c.nodes[j == nc ? 1 : j + 1]
+            wrap[idx] = j == nc ? c.wrap : zero(c.wrap)
             ax[idx] = a[1]; ay[idx] = a[2]
             bx[idx] = b[1]; by[idx] = b[2]
             pv[idx] = -c.pv                    # negated: subtracts the reference field
@@ -689,33 +703,34 @@ function _pack_reference_segments(contours::Vector{PVContour{T}}) where {T}
             idx += 1
         end
     end
-    return ax, ay, bx, by, pv, ka, kb
+    return ax, ay, bx, by, pv, ka, kb, wrap
 end
 
 function _create_beta_plane_workspace(dev::AbstractDevice, ::Type{T}, live_n::Int,
-                                      reference::Vector{PVContour{T}}) where {T}
-    rax, ray, rbx, rby, rpv, rka, rkb = _pack_reference_segments(reference)
+                                      kernel::BetaPlaneQGKernel{T}, domain::PeriodicDomain{T}) where {T}
+    checked = _validate_beta_plane_reference(kernel, domain)
+    rax, ray, rbx, rby, rpv, rka, rkb, rwrap = _pack_reference_segments(checked.reference_contours)
     ref_n = length(rax)
     total = live_n + ref_n
-    function mk(tail::Vector{T})
-        host = zeros(T, total)
+    function mk(tail::Vector{S}) where {S}
+        host = zeros(S, total)
         copyto!(view(host, (live_n + 1):total), tail)
         return to_device(dev, host)
     end
     da = mk(rax)
-    _BetaPlaneWorkspace{T, typeof(da)}(da, mk(ray), mk(rbx), mk(rby),
-                                       mk(rpv), mk(rka), mk(rkb),
-                                       live_n, ref_n, reference)
+    _BetaPlaneWorkspace(da, mk(ray), mk(rbx), mk(rby), mk(rpv), mk(rka), mk(rkb),
+                        mk(rwrap), live_n, ref_n, kernel.reference_contours, domain)
 end
 
 function _get_beta_plane_workspace(dev::AbstractDevice, ::Type{T}, live_n::Int,
-                                   reference::Vector{PVContour{T}}; workspace::ExecutionWorkspace{T}=_default_execution_workspace(T)) where {T}
+                                   kernel::BetaPlaneQGKernel{T}, domain::PeriodicDomain{T};
+                                   workspace::ExecutionWorkspace{T}=_default_execution_workspace(T)) where {T}
     store = workspace.buffers
     key = (_BETA_WS_KEY, T, typeof(dev))
     ws = get(store, key, nothing)
     if ws === nothing || (ws::_BetaPlaneWorkspace).live_n != live_n ||
-       (ws::_BetaPlaneWorkspace).last_reference !== reference
-        ws = _create_beta_plane_workspace(dev, T, live_n, reference)
+       ws.last_reference !== kernel.reference_contours || ws.domain != domain
+        ws = _create_beta_plane_workspace(dev, T, live_n, kernel, domain)
         store[key] = ws
     end
     return ws
@@ -731,17 +746,16 @@ function _beta_plane_velocity_with_ws!(vel::AbstractVector{SVector{2,T}},
     live = 1:N
     @_ka_launch dev N _state_segment_data_kernel!(
         view(bws.ax, live), view(bws.ay, live), view(bws.bx, live), view(bws.by, live),
-        view(bws.pv, live), view(bws.ka, live), view(bws.kb, live),
+        view(bws.pv, live), view(bws.ka, live), view(bws.kb, live), view(bws.wrap, live),
         state.x, state.y, state.pv, state.wrapx, state.wrapy,
         state.offsets, state.lengths, state.corners,
         state.contour_of_node, state.local_index, one(T), N)
-    seg = SegmentData(bws.ax, bws.ay, bws.bx, bws.by, bws.pv, bws.ka, bws.kb)
+    seg = SegmentData(bws.ax, bws.ay, bws.bx, bws.by, bws.pv, bws.ka, bws.kb, bws.wrap)
     _ka_apply_velocity!(gws.dev_vel_x, gws.dev_vel_y, state.x, state.y, seg,
                         QGKernel(kernel.Ld), domain, dev, gws)
-    dy = 2 * domain.Ly / T(length(kernel.reference_contours))
     @_ka_launch dev N _beta_sawtooth_add_ka!(gws.dev_vel_x, state.y,
-                                             kernel.beta, inv(kernel.Ld), dy,
-                                             domain.Ly, N)
+                                             kernel.beta, kernel.Ld, domain.Ly,
+                                             length(kernel.reference_contours), N)
     return _copy_velocity_output!(vel, gws.dev_vel_x, gws.dev_vel_y, dev, N)
 end
 
@@ -754,7 +768,7 @@ function _ka_velocity_from_state!(vel::AbstractVector{SVector{2,T}},
     length(vel) >= N || throw(DimensionMismatch("vel length ($(length(vel))) must be >= total nodes ($N)"))
     N == 0 && return vel
     gws = _get_state_workspace(dev, T, N; workspace=workspace)
-    bws = _get_beta_plane_workspace(dev, T, N, kernel.reference_contours; workspace=workspace)
+    bws = _get_beta_plane_workspace(dev, T, N, kernel, domain; workspace=workspace)
     return _beta_plane_velocity_with_ws!(vel, gws, bws, state, kernel, domain, dev, N)
 end
 
@@ -767,24 +781,23 @@ function _ka_velocity_at_state(state::DeviceContourState{T},
     M == 0 && return SVector{2,T}[]
     N = _device_state_nnodes(state)
     gws = _get_state_workspace(dev, T, N; workspace=workspace)
-    bws = _get_beta_plane_workspace(dev, T, N, kernel.reference_contours; workspace=workspace)
+    bws = _get_beta_plane_workspace(dev, T, N, kernel, domain; workspace=workspace)
     if N > 0
         live = 1:N
         @_ka_launch dev N _state_segment_data_kernel!(
             view(bws.ax, live), view(bws.ay, live), view(bws.bx, live), view(bws.by, live),
-            view(bws.pv, live), view(bws.ka, live), view(bws.kb, live),
+            view(bws.pv, live), view(bws.ka, live), view(bws.kb, live), view(bws.wrap, live),
             state.x, state.y, state.pv, state.wrapx, state.wrapy,
             state.offsets, state.lengths, state.corners,
             state.contour_of_node, state.local_index, one(T), N)
     end
-    seg = SegmentData(bws.ax, bws.ay, bws.bx, bws.by, bws.pv, bws.ka, bws.kb)
+    seg = SegmentData(bws.ax, bws.ay, bws.bx, bws.by, bws.pv, bws.ka, bws.kb, bws.wrap)
     target_x, target_y, vel_x, vel_y = _ka_point_targets(points, dev)
     _ka_apply_velocity!(vel_x, vel_y, target_x, target_y, seg,
                         QGKernel(kernel.Ld), domain, dev, gws)
-    dy = 2 * domain.Ly / T(length(kernel.reference_contours))
     @_ka_launch dev M _beta_sawtooth_add_ka!(vel_x, target_y,
-                                             kernel.beta, inv(kernel.Ld), dy,
-                                             domain.Ly, M)
+                                             kernel.beta, kernel.Ld, domain.Ly,
+                                             length(kernel.reference_contours), M)
     return _ka_points_result(vel_x, vel_y, T, M)
 end
 

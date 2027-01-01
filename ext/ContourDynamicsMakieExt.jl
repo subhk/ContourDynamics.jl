@@ -29,49 +29,47 @@ function _frame_schedule(nsteps::Int, frameskip::Int)
     return frame_indices
 end
 
-# Advance `prob` in place from the last evolved step (`evolved[]`) to `frame`.
-function _evolve_to_frame!(prob, stepper, params, callbacks, evolved::Ref{Int}, frame::Int)
-    # Evolve only for frames after the initial state
-    frame > 0 || return nothing
-    step_offset = evolved[]
-    steps_to_take = frame - step_offset
-    if steps_to_take > 0
-        evolve!(prob, stepper, params; nsteps=steps_to_take, callbacks=callbacks,
-                step_offset=step_offset,
-                run_initial_callbacks=iszero(step_offset))
-        evolved[] = frame
+# Materialize callback iterators once for the whole recording. Run step
+# zero before drawing the initial frame, even for a single-frame video.
+function _frame_advancer(prob, stepper, params, callbacks)
+    batch = ContourDynamics._callback_batch(callbacks)
+    evolve!(prob, stepper, params; nsteps=0, callbacks=batch)
+    evolved = Ref(0)
+    return function advance!(frame)
+        steps = frame - evolved[]
+        if steps > 0
+            evolve!(prob, stepper, params; nsteps=steps, callbacks=batch,
+                    step_offset=evolved[], run_initial_callbacks=false)
+            evolved[] = frame
+        end
+        return nothing
     end
-    return nothing
 end
 
 # Convert a contour's nodes to plottable coordinate vectors, or `nothing` when
-# the contour is empty. Spanning contours represent periodic interfaces and
-# should not be closed visually; ordinary patches repeat the first node at the end.
+# the contour is empty. The last segment of a spanning contour ends at the
+# periodic image of its first node.
 function _contour_line(c)
     nodes = c.nodes
     n = length(nodes)
     n == 0 && return nothing
-    spanning = ContourDynamics.is_spanning(c)
-    n_pts = spanning ? n : n + 1
+    n_pts = n + 1
     xs = Vector{Float64}(undef, n_pts)
     ys = Vector{Float64}(undef, n_pts)
     for i in 1:n
         xs[i] = nodes[i][1]
         ys[i] = nodes[i][2]
     end
-    if !spanning
-        xs[n+1] = nodes[1][1]
-        ys[n+1] = nodes[1][2]
-    end
+    xs[n+1], ys[n+1] = ContourDynamics.next_node(c, n)
     return xs, ys
 end
 
 # Record one frame per entry of `frame_indices`: advance the problem, clear the
 # axis, let `draw!(ax)` redraw the current geometry, then refit the limits.
 function _record_frames(draw!, fig, ax, filename, frame_indices, prob, stepper, params, callbacks)
-    evolved = Ref(0)
+    advance! = _frame_advancer(prob, stepper, params, callbacks)
     Makie.record(fig, filename, frame_indices; framerate=30) do frame
-        _evolve_to_frame!(prob, stepper, params, callbacks, evolved, frame)
+        advance!(frame)
         Makie.empty!(ax)
         draw!(ax)
         # Fit the axis to this frame. Backends that render off screen (e.g.
@@ -154,5 +152,11 @@ end
 # Forwarder so the high-level `Problem` wrapper can be recorded directly.
 ContourDynamics.record_evolution(prob::ContourDynamics.Problem, stepper, params; kwargs...) =
     ContourDynamics.record_evolution(prob.contour_problem, stepper, params; kwargs...)
+
+# `Problem` bundles its stepper and surgery parameters, so it can be recorded
+# without repeating them, matching `evolve!(prob; ...)`.
+ContourDynamics.record_evolution(prob::ContourDynamics.Problem; kwargs...) =
+    ContourDynamics.record_evolution(prob.contour_problem, prob.stepper,
+                                     prob.surgery_params; kwargs...)
 
 end # module

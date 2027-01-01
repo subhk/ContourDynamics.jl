@@ -4,17 +4,13 @@
 # F(u; h, h_sq) = u*log(u² + h²) - 2u + 2h*arctan(u/h)
 @inline function _euler_antideriv(u::T, h::T, h_sq::T) where {T}
     r2 = u * u + h_sq
-    # Threshold: eps(T)^2 ≈ 5e-32 for Float64.  Only catches points at
-    # essentially zero distance; self-segment contributions with small but
-    # nonzero r remain correctly evaluated (their log-integral is meaningful).
-    if r2 < eps(T)^2
-        return zero(T)
-    end
+    # Only a point at exactly zero distance is degenerate (u log r² → 0). An
+    # absolute floor here would discard real contributions in coordinates
+    # whose length scale is small.
+    iszero(r2) && return zero(T)
     val = u * log(r2) - 2 * u
-    # Guard against h/h division: when h² ≤ eps(T)², the atan term
-    # 2h·atan(u/h) → ±π·h is at most π·eps(T), negligible at Float64 scale.
-    # Use h_sq threshold consistent with the r2 guard above.
-    if h_sq > eps(T)^2
+    # 2h·atan(u/h) → 0 with h; skip only the 0/0 form.
+    if !iszero(h)
         val += 2 * h * atan(u / h)
     end
     return val
@@ -29,14 +25,17 @@ end
     u = u_a - half
     h_abs = abs(h)
 
-    if abs(u) > T(16) * max(half, h_abs)
+    # Cancellation depends on distance in panel lengths, including targets
+    # far from the line in the normal direction. This guard also keeps the
+    # denominator of the single-angle formula strictly positive.
+    if max(abs(u), h_abs) > T(16) * half
         up = u + half
         um = u - half
         h_sq = h * h
         rp2 = up * up + h_sq
         rm2 = um * um + h_sq
         log_ratio = log1p(T(4) * u * half / rm2)
-        angle = h_abs > eps(T) ?
+        angle = !iszero(h_abs) ?
             T(2) * h_abs * atan(T(2) * h_abs * half /
                                 (h_sq + u * u - half * half)) : zero(T)
         return u * log_ratio + half * (log(rp2) + log(rm2)) -
@@ -83,29 +82,32 @@ const _K0_CHEBYSHEV = (
 
 # K₀(z) + log(z/2) + γ = Σ b_k y^k - log(z/2)(I₀(z) - 1), y = z²/4, for z ≤ 2.
 # Both sums are O(z²): no subtraction of two O(log(1/z)) quantities.
-@inline function _besselk0_correction(z::T) where {T<:Union{Float32, Float64}}
-    iszero(z) && return zero(T)
-    y = z * z / 4
-    i0_minus_1 = y * evalpoly(y, map(T, _K0_SERIES_I0))
-    return y * evalpoly(y, map(T, _K0_SERIES_K0)) - log(z / 2) * i0_minus_1
-end
-
 @inline function _besselk0_correction(z::T) where {T}
     iszero(z) && return zero(T)
     y = z * z / 4
+    return y * _besselk0_correction_series(y, log(z / 2))
+end
+
+# Leave the common factor y outside the series so the QG energy can
+# cancel it against Ld² before either factor leaves the floating-point range.
+@inline function _besselk0_correction_series(y::T, log_half::T) where {T<:Union{Float32, Float64}}
+    return evalpoly(y, map(T, _K0_SERIES_K0)) - log_half * evalpoly(y, map(T, _K0_SERIES_I0))
+end
+
+@inline function _besselk0_correction_series(y::T, log_half::T) where {T}
     γ = T(Base.MathConstants.eulergamma)
-    i0_minus_1 = zero(T)
+    i0_series = zero(T)
     s = zero(T)
     term = one(T)
     harmonic = zero(T)
     for k in 1:1000
-        term *= y / T(k)^2
+        k == 1 || (term *= y / T(k)^2)
         harmonic += one(T) / T(k)
-        i0_minus_1 += term
+        i0_series += term
         s += term * (harmonic - γ)
         term * harmonic < eps(T) * abs(s) && break
     end
-    return s - log(z / 2) * i0_minus_1
+    return s - log_half * i0_series
 end
 
 # Chebyshev series Σ c_k T_{k-1}(t) (c₁ already halved), by Clenshaw's recurrence.
@@ -155,6 +157,20 @@ function _besselk0_scalar(x::T) where {T}
     return sqrt(T(π) / (2 * x)) * exp(-x) / s
 end
 
+# Use the ordinary squared distance in inner quadrature loops, falling back
+# to scaled arithmetic when squaring loses the range of the input type.
+@inline function _panel_distance(x::T, y::T) where {T}
+    r2 = x * x + y * y
+    return isfinite(r2) && r2 >= floatmin(T) ? sqrt(r2) : hypot(x, y)
+end
+
+@inline function _sqg_asinh_ratio(u::T, h::T) where {T}
+    z = u / h
+    # The ratio may overflow for a tiny positive regularization length
+    # even though its inverse hyperbolic sine is well within range.
+    return isinf(z) ? copysign(log(abs(u)) - log(h) + log(T(2)), u) : asinh(z)
+end
+
 # Evaluate asinh(u_a/h) - asinh(u_b/h) without subtracting nearly equal
 # antiderivatives when the whole panel is far to one side of the target.  The
 # half-difference identity
@@ -167,21 +183,22 @@ end
 @inline function _sqg_asinh_difference(u_a::T, u_b::T, h_eff::T,
                                        ds_len::T) where {T}
     signbit(u_a) != signbit(u_b) &&
-        return asinh(u_a / h_eff) - asinh(u_b / h_eff)
+        return _sqg_asinh_ratio(u_a, h_eff) - _sqg_asinh_ratio(u_b, h_eff)
 
-    radius_a = hypot(u_a, h_eff)
-    radius_b = hypot(u_b, h_eff)
+    radius_a = _panel_distance(u_a, h_eff)
+    radius_b = _panel_distance(u_b, h_eff)
     scale = max(radius_a, radius_b)
     ratio = (ds_len / scale) / (radius_a / scale + radius_b / scale)
     # Near an endpoint the ratio approaches one, where rounding can make
     # `atanh(ratio)` inaccurate or infinite.  In that regime the two asinh
     # values are well separated, so direct subtraction is the stable form.
     ratio < T(0.5) && return T(2) * atanh(ratio)
-    return asinh(u_a / h_eff) - asinh(u_b / h_eff)
+    return _sqg_asinh_ratio(u_a, h_eff) - _sqg_asinh_ratio(u_b, h_eff)
 end
 
 @inline function _sqg_erf_over_r(α::T, r2::T) where {T}
-    if r2 > eps(T)^2
+    # erf(αr)/r → 2α/√π; the switch is on the dimensionless αr.
+    if α * α * r2 > eps(T)^2
         r = sqrt(r2)
         return erf(α * r) / r
     end

@@ -3,40 +3,10 @@
 # rebuilding a device state from the rewritten outputs.
 
 @inline function _flat_closed_area2(x, y, wrapx, wrapy, offsets, lengths, ci)
-    n = lengths[ci]
-    n < 3 && return zero(eltype(x))
-    off = offsets[ci]
-    ox = x[off]
-    oy = y[off]
-    area2 = zero(eltype(x))
-    @inbounds for li in 1:n
-        g = off + li - 1
-        if li < n
-            nx = x[g + 1]
-            ny = y[g + 1]
-        else
-            nx = x[off] + wrapx[ci]
-            ny = y[off] + wrapy[ci]
-        end
-        px = x[g] - ox
-        py = y[g] - oy
-        next_x = nx - ox
-        next_y = ny - oy
-        area2 += px * next_y - next_x * py
-    end
-    return area2
-end
-
-@inline function _flat_point_segment_dist2_in_domain(px, py, ax, ay, bx, by,
-                                                     periodic, Lx, Ly)
-    if periodic
-        px = _flat_wrap_coord(px, Lx)
-        py = _flat_wrap_coord(py, Ly)
-        ax, ay, bx, by = _flat_shift_segment_to_image(
-            ax, ay, bx, by, px, py, periodic, Lx, Ly)
-    end
-    d2, _, _ = _flat_point_segment_closest(px, py, ax, ay, bx, by)
-    return d2
+    T = eltype(x)
+    W = promote_type(T, Float64)
+    wrap = SVector{2,W}(wrapx[ci], wrapy[ci])
+    return 2T(_polygon_area((x, y), offsets[ci], lengths[ci], wrap))
 end
 
 @kernel function _topology_rewrite_size_kernel!(op, valid, node_from_first,
@@ -47,7 +17,7 @@ end
                                                 out_len1, out_len2, pair_ci,
                                                 pair_i, pair_cj, pair_j, x, y,
                                                 wrapx, wrapy, offsets, lengths,
-                                                periodic, Lx, Ly, npairs)
+                                                periodic, Lx, Ly, cutoff2, npairs)
     k = @index(Global)
     if k <= npairs
         ci = pair_ci[k]
@@ -64,7 +34,6 @@ end
         ax1 = x[g1]
         ay1 = y[g1]
         i_end = i < n1 ? i + 1 : 1
-        g1_end = offsets[ci] + i_end - 1
         bx1 = i < n1 ? x[g1 + 1] : x[offsets[ci]] + wrapx[ci]
         by1 = i < n1 ? y[g1 + 1] : y[offsets[ci]] + wrapy[ci]
 
@@ -78,63 +47,30 @@ end
         shift_x = zero(eltype(x))
         shift_y = zero(eltype(y))
         if op_k == UInt8(2) && periodic
-            raw_x = ax1 - ax2
-            raw_y = ay1 - ay2
-            shift_x = round(raw_x / (2 * Lx)) * (2 * Lx)
-            shift_y = round(raw_y / (2 * Ly)) * (2 * Ly)
+            shift_x, shift_y = _flat_merge_shift(
+                ax1, ay1, bx1, by1, ax2, ay2, bx2, by2, Lx, Ly)
             ax2 += shift_x
             ay2 += shift_y
             bx2 += shift_x
             by2 += shift_y
         end
 
-        best_d2 = _flat_point_segment_dist2_in_domain(
-            ax1, ay1, ax2, ay2, bx2, by2, periodic, Lx, Ly)
-        best_x = ax1
-        best_y = ay1
-        best_node_from_first = UInt8(1)
-        best_node_idx = i
-        best_seg_idx = j_eff
-
-        x1_end = x[g1_end]
-        y1_end = y[g1_end]
-        d2 = _flat_point_segment_dist2_in_domain(
-            x1_end, y1_end, ax2, ay2, bx2, by2, periodic, Lx, Ly)
-        if d2 < best_d2
-            best_d2 = d2
-            best_x = x1_end
-            best_y = y1_end
-            best_node_from_first = UInt8(1)
-            best_node_idx = i_end
-            best_seg_idx = j_eff
+        endpoint = _flat_stitch_endpoint(ax1, ay1, bx1, by1, ax2, ay2, bx2, by2, cutoff2)
+        from_first = endpoint <= 2
+        best_node_from_first = UInt8(from_first)
+        best_seg_idx = from_first ? j_eff : i
+        if from_first
+            best_node_idx = endpoint == 1 ? i : i_end
+            best_x = endpoint == 1 ? ax1 : bx1
+            best_y = endpoint == 1 ? ay1 : by1
+        else
+            best_node_idx = endpoint == 3 ? j_eff : j_end
+            best_x = endpoint == 3 ? ax2 : bx2
+            best_y = endpoint == 3 ? ay2 : by2
         end
+        inserted = best_seg_idx + 1
 
-        d2 = _flat_point_segment_dist2_in_domain(
-            ax2, ay2, ax1, ay1, bx1, by1, periodic, Lx, Ly)
-        if d2 < best_d2
-            best_d2 = d2
-            best_x = ax2
-            best_y = ay2
-            best_node_from_first = UInt8(0)
-            best_node_idx = j_eff
-            best_seg_idx = i
-        end
-
-        d2 = _flat_point_segment_dist2_in_domain(
-            bx2, by2, ax1, ay1, bx1, by1, periodic, Lx, Ly)
-        if d2 < best_d2
-            best_x = bx2
-            best_y = by2
-            best_node_from_first = UInt8(0)
-            best_node_idx = j_end
-            best_seg_idx = i
-        end
-
-        inserted = best_seg_idx == (op_k == UInt8(1) ? n1 : (best_node_from_first == UInt8(1) ? n2 : n1)) ?
-                   (op_k == UInt8(1) ? n1 : (best_node_from_first == UInt8(1) ? n2 : n1)) + 1 :
-                   best_seg_idx + 1
-
-        valid_k = UInt8(1)
+        valid_k = UInt8(!iszero(endpoint))
         count_k = 1
         len1 = 0
         len2 = 0
@@ -176,7 +112,7 @@ end
 function _device_topology_rewrite_plan_from_vectors(flat::FlatContourTopology{T},
                                                     pair_ci, pair_i, pair_cj, pair_j,
                                                     domain::AbstractDomain,
-                                                    dev::AbstractDevice) where {T}
+                                                    dev::AbstractDevice; δ=Inf) where {T}
     npairs = length(pair_ci)
     op = device_zeros(dev, UInt8, npairs)
     valid = device_zeros(dev, UInt8, npairs)
@@ -199,7 +135,7 @@ function _device_topology_rewrite_plan_from_vectors(flat::FlatContourTopology{T}
             stitch_x, stitch_y, merge_shift_x, merge_shift_y,
             out_count, out_len1, out_len2, pair_ci, pair_i,
             pair_cj, pair_j, flat.x, flat.y, flat.wrapx, flat.wrapy,
-            flat.offsets, flat.lengths, periodic, Lx, Ly, npairs)
+            flat.offsets, flat.lengths, periodic, Lx, Ly, T(δ)^2, npairs)
     end
 
     return DeviceTopologyRewritePlan(pair_ci, pair_i, pair_cj, pair_j, op,
@@ -213,10 +149,10 @@ end
 function _device_topology_rewrite_plan(input::_DeviceContourInput,
                                        selected_pairs::_DevicePairList,
                                        domain::AbstractDomain=UnboundedDomain(),
-                                       dev::AbstractDevice=CPU())
+                                       dev::AbstractDevice=CPU(); δ=Inf)
     c = _as_candidates(selected_pairs, dev)
     return _device_topology_rewrite_plan_from_vectors(
-        _as_flat(input, dev), c.ci, c.i, c.cj, c.j, domain, dev)
+        _as_flat(input, dev), c.ci, c.i, c.cj, c.j, domain, dev; δ)
 end
 _device_topology_rewrite_plan(input::_DeviceContourInput, selected_pairs::_DevicePairList,
                               dev::AbstractDevice) =
@@ -459,10 +395,14 @@ end
 end
 
 # Backend-level launch (same as `@_ka_launch`, for helpers that only hold a
-# KernelAbstractions backend rather than an `AbstractDevice`).
+# KernelAbstractions backend rather than an `AbstractDevice`). Like
+# `@_ka_launch` it does not synchronize: launches on a backend run in
+# submission order, every consumer of these scans is another launch or a bulk
+# host copy (`to_cpu`), and the host copy waits for the queue. A per-launch
+# synchronize would only add a blocking round trip to each of the O(log n)
+# scan passes.
 @inline function _ka_run(backend, n, builder, args...)
     builder(backend)(args...; ndrange=n)
-    KernelAbstractions.synchronize(backend)
     return nothing
 end
 

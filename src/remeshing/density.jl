@@ -11,6 +11,7 @@ end
 
 function _dritschel_segment_densities(c::PVContour{T}, params::SurgeryParams,
                                       sources=(c,);
+                                      domain::AbstractDomain=UnboundedDomain(),
                                       _arc_buf::Union{Nothing,Vector{T}}=nothing,
                                       _source_data=nothing) where {T}
     n = nnodes(c)
@@ -60,7 +61,9 @@ function _dritschel_segment_densities(c::PVContour{T}, params::SurgeryParams,
                 ei = source_lengths[i]
                 iszero(ei) && continue
                 mid = (source.nodes[i] + next_node(source, i)) / T(2)
-                d = xj - mid
+                # Keep the chord in the contour's own image, but measure
+                # proximity to its nearest copy across periodic seams.
+                d = _min_image(xj - mid, domain)
                 d2 = max(d[1]^2 + d[2]^2, d2_floor)
                 weight = ei * abs_pv / d2
                 denominator += weight

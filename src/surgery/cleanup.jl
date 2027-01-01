@@ -3,7 +3,7 @@
 # ── Filament Removal ─────────────────────────────────────
 
 function _contour_perimeter(c::PVContour{T}) where {T}
-    # Perimeter is used as a cheap thickness proxy during filament cleanup.
+    # Perimeter bounds how many nodes fit on the contour at spacing μ.
     n = nnodes(c)
     n < 2 && return zero(T)
     perimeter = zero(T)
@@ -14,10 +14,28 @@ function _contour_perimeter(c::PVContour{T}) where {T}
     return perimeter
 end
 
-# Whether a labelled-corner contour is unresolved reconnection debris: too few
-# nodes, or thinner than μ (mean width 2A/P below μ, which covers every such
-# contour with perimeter below 4μ by the isoperimetric inequality).
-function _is_corner_filament(c::PVContour{T}, area::T, perimeter::T, μ::T) where {T}
+# Whether a labelled-corner contour is unresolved reconnection debris. Every
+# clause is bounded by the remeshing resolution, so a contour the mesh can
+# still represent is never discarded here, however thin it is:
+#
+#   * four or fewer nodes (Dritschel 1988);
+#   * area at most μ²: smaller than one cell of the finest mesh;
+#   * perimeter below 4μ: fewer than four nodes fit even at the finest spacing;
+#   * mean width 2A/P below μ *and* perimeter below 4Δ_max: a sliver less than
+#     one cell wide that remeshing is allowed to reduce to four or fewer nodes
+#     (its area is below 2μΔ_max). These are the lens- and wedge-shaped
+#     offcuts left between two nearby reconnections.
+#
+# Thinness alone is deliberately *not* a criterion. Split daughters, merged
+# contours, and shed arms all carry corner labels, and a long arm of mean width
+# below μ can hold order-one circulation. Filaments thinner than δ are pinched
+# off by reconnection, and the pieces are then removed by the bounded rules
+# above or by `area_min`.
+#
+# The device twin `_mark_filament_contours_kernel!` applies the identical
+# predicate; keep the two in step.
+function _is_corner_filament(c::PVContour{T}, area::T, perimeter::T, μ::T,
+                             Δ_max::T=zero(T)) where {T}
     any(c.corners) || return false
     # Dritschel (1988) removes contours with too few nodes (four or fewer) as
     # unresolved surgical debris.  Restricting this rule to labelled-corner
@@ -25,45 +43,63 @@ function _is_corner_filament(c::PVContour{T}, area::T, perimeter::T, μ::T) wher
     # a chance to resolve them.
     nnodes(c) <= 4 && return true
     μ > zero(T) || return false
-    perimeter <= eps(T) && return true
-    width = T(2) * area / perimeter
-    return area <= μ^2 || width < μ
+    (area <= μ * μ || perimeter < T(4) * μ) && return true
+    return perimeter < T(4) * Δ_max && T(2) * area < μ * perimeter
 end
 
 """
-    remove_filaments!(contours, area_min[, μ])
+    remove_filaments!(contours, area_min[, μ[, Δ_max]])
 
 Remove unresolved closed contours from `contours` in place.
 
-Closed contours with area below `area_min` are discarded. When `μ` is supplied,
-very short or thin labelled-corner fragments produced by reconnection are also
-removed. Spanning contours are retained.
+Closed contours with fewer than three nodes or with area below `area_min` are
+discarded. Contours carrying a labelled corner (split daughters, merged
+contours, and contours with a promoted high-curvature node) are additionally
+discarded as reconnection debris when they are below the remeshing resolution:
+
+- four or fewer nodes;
+- if `μ` is supplied: area at most `μ^2`, or perimeter below `4μ`;
+- if `Δ_max` is also supplied: mean width `2A/P` below `μ` together with
+  perimeter below `4Δ_max` (area below `2μΔ_max`).
+
+Thinness alone never removes a contour: a long filament of mean width below `μ`
+is kept. Spanning contours are retained.
+
+A closed contour without corner labels is kept whenever its area is at least
+`area_min`. If its perimeter is below `4μ` a one-time warning is logged: the
+contour is below the remeshing resolution. [`surgery!`](@ref) keeps it — such
+contours are exempt from high-curvature corner labelling, so they never become
+corner debris on their own — but cannot resolve its shape.
 """
-function remove_filaments!(contours::Vector{PVContour{T}}, area_min, μ=nothing) where {T}
-    # Remove unresolved closed debris. The optional μ cutoff also rejects very
-    # short or thin labelled-corner fragments produced by reconnection.
+function remove_filaments!(contours::Vector{PVContour{T}}, area_min, μ=nothing,
+                           Δ_max=nothing) where {T}
     amin = T(area_min)
     μ_cut = μ === nothing ? zero(T) : T(μ)
+    Δ_cut = (μ === nothing || Δ_max === nothing) ? zero(T) : T(Δ_max)
     filter!(contours) do c
         is_spanning(c) && return true
         nnodes(c) >= 3 || return false
         area = abs(vortex_area(c))
         area >= amin || return false
         perimeter = _contour_perimeter(c)
-        # Size rules beyond area_min apply only to labelled-corner debris, so
-        # small user vortices are kept even when remeshing cannot resolve them.
-        any(c.corners) && return !_is_corner_filament(c, area, perimeter, μ_cut)
+        # Size rules beyond area_min apply only to labelled-corner contours.
+        any(c.corners) && return !_is_corner_filament(c, area, perimeter, μ_cut, Δ_cut)
         perimeter < T(4) * μ_cut &&
-            @warn "remove_filaments!: keeping a closed contour of perimeter $perimeter < 4μ = $(4μ_cut), below the remeshing resolution (fewer than four nodes fit at spacing μ). Reduce μ to resolve it." maxlog=1
+            @warn "remove_filaments!: a closed contour of perimeter $perimeter < 4μ = $(4μ_cut) is below the remeshing resolution (fewer than four nodes fit at spacing μ). It is kept as given: surgery does not label corners on it and does not remove it, but remeshing cannot resolve its shape. Reduce μ and δ to resolve it." maxlog=1
         return true
     end
 end
 
-function _demote_obtuse_corners!(contours::Vector{PVContour{T}}) where {T}
+function _demote_obtuse_corners!(contours::Vector{PVContour{T}}, δ=zero(T),
+                                 domain::AbstractDomain=UnboundedDomain()) where {T}
     # Batch wrapper used after every remesh stage, when fixed corners may have
-    # relaxed into ordinary smooth contour points.
+    # relaxed into ordinary smooth contour points. `δ` sets the tolerance for
+    # recognising the coincident nodes of a reconnection stitch, which keep
+    # their labels. Node positions are not changed, so updating the contours
+    # one at a time does not affect the coincidence test.
+    periodic, Lx, Ly = _flat_surgery_domain(domain, T)
     for i in eachindex(contours)
-        contours[i] = _demote_obtuse_corners(contours[i])
+        contours[i] = _demote_obtuse_corners(contours, i, T(δ), periodic, Lx, Ly)
     end
     return contours
 end
@@ -95,7 +131,7 @@ function _check_spanning_proximity(contours::Vector{PVContour{T}}, δ,
         is_spanning(c) || continue
         has_spanning = true
         for sn in c.nodes
-            sn_w = _wrap_query_pt(sn, domain)
+            sn_w = wrap_node(sn, domain)
             bx = floor(Int, sn_w[1] / δ)
             by = floor(Int, sn_w[2] / δ)
             _push_spanning_bin!(spanning_bins, (bx, by), sn)
@@ -124,7 +160,7 @@ function _check_spanning_proximity(contours::Vector{PVContour{T}}, δ,
     for c in contours
         is_spanning(c) && continue
         for node in c.nodes
-            node_w = _wrap_query_pt(node, domain)
+            node_w = wrap_node(node, domain)
             bx = floor(Int, node_w[1] / δ)
             by = floor(Int, node_w[2] / δ)
             for dbx in -1:1, dby in -1:1

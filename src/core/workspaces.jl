@@ -5,11 +5,9 @@ mutable struct _VelocityScratch{T<:AbstractFloat}
     layer_curvatures::Vector{Vector{Vector{T}}}
     offsets::Vector{Int}
     target_nodes::Vector{SVector{2,T}}
-    mode_vel::Vector{SVector{2,T}}
-    to_physical::Matrix{T}
-    to_modal::Matrix{T}
+    # Float32 layer velocities can be small differences of large modal velocities.
+    wide_layer_velocity::Vector{Vector{SVector{2,Float64}}}
     energy_partial::Vector{T}
-    modal_kernel::Any
     # Periodic structure-factor far fields (`_EwaldFarField`), built on first use.
     ewald_far::Any
 end
@@ -20,10 +18,8 @@ function _VelocityScratch{T}() where {T<:AbstractFloat}
                                Vector{Vector{T}}[],
                                Int[],
                                SVector{2,T}[],
-                               SVector{2,T}[],
-                               Matrix{T}(undef, 0, 0),
-                               Matrix{T}(undef, 0, 0),
-                               T[], nothing, nothing)
+                               Vector{SVector{2,Float64}}[],
+                               T[], nothing)
 end
 
 

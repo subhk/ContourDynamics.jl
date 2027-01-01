@@ -123,14 +123,17 @@ RecordedArrays, and OrdinaryDiffEq integrations are likewise optional
 extensions, so the core solver carries no dependency on them.
 
 Geometric diagnostics use polygon formulas. Energy approximates the
-model-specific Hamiltonian using $3\times3$ Gauss–Legendre quadrature over pairs
-of straight segments, whereas velocity generally uses cubic arcs, so it is not
-an exact invariant of the discrete time-stepping scheme. The contour-wise
+model-specific Hamiltonian on straight segments. Nearby Euler and SQG
+panels use endpoint integrals to resolve cancellation along thin patches.
+QG refines nearby pairs to resolve short deformation radii. Smooth terms
+use Gauss–Legendre quadrature. Strongly softened periodic SQG uses Fourier integrals along
+each segment. Velocity generally uses cubic arcs, so the discrete time-stepping
+scheme need not conserve this polygonal energy exactly. The contour-wise
 enstrophy diagnostic omits cross-terms for arbitrary nested scalar jumps, as
 documented in the diagnostic definitions. A verification script,
 `paper/validate.jl`, compares circular-patch velocity and Hamiltonian values
 for each kernel against independent references and checks convergence under
-refinement, with results recorded in `paper/README.md`; the test suite covers
+refinement, with results recorded in `paper/README.md`. The test suite covers
 periodic inversion, layer coupling, surgery, CPU/GPU agreement, and
 allocations.
 

@@ -122,24 +122,30 @@ familiar entry points for contributors navigating the source tree.
 
 ## Test groups
 
-The group registry is `test/test_groups.jl`. Use:
+`test/runtests.jl` selects from five suites. Add each regression case to the
+suite that covers the affected behavior.
+
+| Suite | Groups | Main checks |
+|---|---|---|
+| `test_core.jl` | `core` | Problem setup, storage ownership, geometry, stepping and threading |
+| `test_surgery.jl` | `core` or `surgery` | Remeshing, contact search and topology changes on host and packed contours |
+| `test_numerical.jl` | `numerical` | Analytical solutions, independent Fourier and image sums, conservation and precision |
+| `test_device.jl` | `device`, `performance`, `hardware` | Packed kernels on CPU, allocation limits and opt-in CUDA checks |
+| `test_extensions.jl` | `extensions`, `jld2`, `diffeq`, `recorded` | Checkpoints, solver callbacks and recorded diagnostics |
 
 ```bash
 julia --project=. --threads=2 test/runtests.jl core
+julia --project=. test/runtests.jl surgery
 julia --project=. --threads=2 test/runtests.jl numerical device performance
 julia --project=. test/runtests.jl jld2
 julia --project=. test/runtests.jl hardware
 ```
 
-`core` includes state/workspace contracts, geometry, stepping, and surgery.
-`numerical` contains independent scientific oracles. `device` exercises KA on
-CPU, `performance` checks allocations, and `hardware` requires working CUDA.
-`jld2`, `diffeq`, and `recorded` request individual extensions; `extensions`
-requires all three. No arguments or `all` runs all CPU groups and installed
-extensions. Only missing optional dependencies are skipped; load failures and
-test failures propagate. CI provisions extension dependencies explicitly.
+With no arguments or `all`, the runner selects all CPU groups and installed
+extensions. Explicit extension groups require their dependencies. The
+`extensions` group requests all three. The `hardware` group requires a
+functional CUDA device.
 
-The periodic velocity regression guard reads its pinned baseline from
-`test/data/periodic_velocity_baseline.txt`; regenerate it with
-`test/gen_periodic_velocity_baseline.jl` only after an intentional change to
-the periodic velocity numerics.
+The periodic tests compute reference values from the contour geometry.
+For straight edges, they integrate each edge in Fourier space and sum the
+modes independently of the solver's Ewald cache.

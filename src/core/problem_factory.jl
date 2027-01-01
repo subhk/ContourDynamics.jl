@@ -20,8 +20,47 @@ _convert_contours_precision(::Type{T},
                             contours::AbstractVector{<:PVContour}) where {T<:AbstractFloat} =
     PVContour{T}[_convert_contour_precision(T, c) for c in contours]
 
+_convert_contours_precision(::Type{T}, contours) where {T<:AbstractFloat} =
+    throw(ArgumentError(
+        "contours must be a Vector{PVContour} (wrap a single contour as `[c]`); " *
+        "got $(typeof(contours))."))
+
 function _convert_layers_precision(::Type{T}, layers::Tuple) where {T<:AbstractFloat}
     return map(layer -> _convert_contours_precision(T, layer), layers)
+end
+
+_convert_layers_precision(::Type{T}, layers) where {T<:AbstractFloat} =
+    throw(ArgumentError(
+        "`layers` must be a tuple of contour vectors, one per layer, e.g. " *
+        "`(layer1, layer2)`; got $(typeof(layers))."))
+
+# Keywords that the selected kernel/domain would silently ignore are almost
+# always a mistake (most often a forgotten `domain=:periodic`), and the
+# resulting run looks valid while solving a different problem. Reject them.
+function _reject_unused_keywords(kernel::Symbol, domain::Symbol, Ld, coupling,
+                                 beta::Real, δ_sqg::Real, Lx::Real, Ly::Real)
+    domain === :unbounded && !(isnan(Lx) && isnan(Ly)) && throw(ArgumentError(
+        "`Lx`/`Ly` were given but domain=:unbounded ignores them; pass " *
+        "domain=:periodic for a periodic domain."))
+    Ld === nothing || kernel in (:qg, :beta_plane_qg, :multilayer_qg) ||
+        throw(ArgumentError("`Ld` is not used by kernel=:$kernel; pass kernel=:qg, " *
+                            ":beta_plane_qg or :multilayer_qg, or drop `Ld`."))
+    isnan(beta) || kernel === :beta_plane_qg || throw(ArgumentError(
+        "`beta` is only used by kernel=:beta_plane_qg, not kernel=:$kernel."))
+    isnan(δ_sqg) || kernel === :sqg || throw(ArgumentError(
+        "`δ_sqg` is only used by kernel=:sqg, not kernel=:$kernel."))
+    coupling === nothing || kernel === :multilayer_qg || throw(ArgumentError(
+        "`coupling` is only used by kernel=:multilayer_qg, not kernel=:$kernel."))
+    return nothing
+end
+
+function _check_finite_contours(contours::AbstractVector{<:PVContour})
+    for (i, c) in pairs(contours)
+        all(node -> isfinite(node[1]) && isfinite(node[2]), c.nodes) ||
+            throw(ArgumentError("contour $i has non-finite node coordinates."))
+        isfinite(c.pv) || throw(ArgumentError("contour $i has non-finite pv $(c.pv)."))
+    end
+    return nothing
 end
 
 function _validate_problem_layout(kernel::Symbol, contours, layers)
@@ -106,6 +145,8 @@ end
 Base.@constprop :aggressive function _build_contour_problem(is_multilayer::Bool, kernel,
                                                             domain, contours, layers, dev, workspace)
     if is_multilayer
+        length(layers) == nlayers(kernel) || throw(ArgumentError(
+            "the kernel has $(nlayers(kernel)) layers but `layers` has $(length(layers)) entries."))
         return MultiLayerContourProblem(kernel, domain, layers; dev=dev, workspace=workspace)
     elseif kernel isa BetaPlaneQGKernel
         domain isa PeriodicDomain || throw(ArgumentError(
@@ -134,7 +175,10 @@ end
 Base.@constprop :aggressive function _build_surgery(surgery, ::Type{T}) where {T}
     # Accept either an explicit SurgeryParams or a named preset. Presets are
     # intentionally conservative defaults for examples, not universal settings.
-    surgery isa SurgeryParams && return surgery
+    surgery isa SurgeryParams{T} && return surgery
+    # Surgery lengths must share the problem float type, like the contours.
+    surgery isa SurgeryParams && return SurgeryParams(
+        T(surgery.δ), T(surgery.μ), T(surgery.Δ_max), T(surgery.area_min), surgery.n_surgery)
     surgery === :none && return nothing
     if surgery isa Symbol
         haskey(_SURGERY_PRESETS, surgery) || throw(ArgumentError(
@@ -203,6 +247,9 @@ Base.@constprop :aggressive function Problem(;
     isnan(δ_sqg) || isnan(delta_sqg) || throw(ArgumentError(
         "Specify only one of `δ_sqg` and the legacy `delta_sqg`."))
     sqg_regularization = isnan(δ_sqg) ? delta_sqg : δ_sqg
+    _reject_unused_keywords(kernel, domain, Ld, coupling, beta, sqg_regularization, Lx, Ly)
+    is_multilayer ? foreach(_check_finite_contours, typed_layers) :
+                    _check_finite_contours(typed_contours)
     built_kernel = _build_kernel(T, kernel, Ld, coupling, layer_thicknesses,
                                  sqg_regularization, beta)
     built_domain = _build_domain(T, domain, Lx, Ly)

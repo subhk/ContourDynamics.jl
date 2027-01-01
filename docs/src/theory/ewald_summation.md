@@ -72,7 +72,10 @@ Here:
 - ``|\mathbf{k}|^2=k_x^2+k_y^2`` is the squared wavenumber
 - the term ``\mathbf{k} \neq 0`` excludes the zero mode
 - the Gaussian factor ``e^{-|\mathbf{k}|^2/(4\alpha^2)}`` makes the Fourier sum converge rapidly
-- the sum is truncated in code by `n_fourier`
+- the sum is truncated in code by `n_fourier`: the number of modes along the
+  shorter axis of the domain. The longer axis carries
+  ``\lceil n_{\text{fourier}}L_{\max}/L_{\min}\rceil`` modes (at most 1024), so
+  both axes are cut at the same wavenumber ``\pi n_{\text{fourier}}/L_{\min}``
 
 This Fourier-space sum represents the smooth long-range part of the periodic
 interaction. It is the part that would be awkward to compute accurately by
@@ -100,14 +103,19 @@ rejects tables without this symmetry.
 The real-space terms decay like ``e^{-\alpha^2r^2}`` and the Fourier
 coefficients like ``e^{-k^2/(4\alpha^2)}``, so ``\alpha`` trades one sum against
 the other. The package takes the largest ``\alpha`` for which the first omitted
-Fourier mode, ``k=\pi(n_{\text{fourier}}+1)/\max(L_x,L_y)``, is negligible at
+Fourier mode, ``k=\min(\pi(n_x+1)/L_x,\,\pi(n_y+1)/L_y)`` with ``n_x,n_y`` the
+per-axis mode counts (``\approx\pi(n_{\text{fourier}}+1)/L_{\min}``), is negligible at
 the working precision: more Fourier modes make the real-space sums
 shorter-ranged, and images farther than ``\sqrt{u_c}/\alpha`` (with
 ``e^{-u_c}`` below rounding) are skipped. If the `n_images` block cannot then
 keep the real-space truncation equally small, as happens for few images or
 high-precision types, ``\alpha`` instead balances the two truncation errors.
 The default `n_fourier = 16` leaves little beyond the nearest images in real
-space.
+space, and with the per-axis mode counts it holds rounding-level accuracy on
+elongated domains as well (checked up to an aspect ratio of 32). When a
+requested truncation cannot reach rounding accuracy, i.e. when ``\alpha`` has
+to balance and ``e^{-kR/2}`` (``R`` the edge of the image block) exceeds
+rounding, building the cache emits a one-time warning.
 
 ### Near and Far Fields
 
@@ -152,9 +160,13 @@ The unbounded Euler and regularized SQG contributions are analytic for straight
 segments. For cubic arcs, the base contribution also uses quadrature, as
 described in [Contour Surgery](contour_surgery.md#Curved-Segment-Velocity).
 
-Either way, only a smooth function is left for numerical quadrature. This is
-important because quadrature is most reliable on smooth integrands, not on
-functions with logarithmic or stronger singular behavior.
+A long panel can pass close to several periodic images of the target, even
+after its midpoint has been moved into the nearest cell. For each nearby
+image the solver replaces the five-point sample of the unbounded kernel
+with its separately integrated contribution. The periodic Euler calculation
+handles the logarithm once, so QG only needs to adjust the remaining
+difference. These corrections leave the common Fourier source points
+unchanged for bulk velocity evaluation.
 
 ## QG Periodic Decomposition
 
@@ -198,7 +210,14 @@ truncation (`n_fourier`, `n_images`) also converges the correction. The series
 for ``P`` is used while ``x\le 4``; beyond that, ``\kappa`` is so large that
 ``K_0`` decays within a few periods, and the velocity sums the unbounded QG
 segment contribution over images directly (keeping the zero-mean convention by
-removing ``1/(A\kappa^2)``).
+removing ``1/(A\kappa^2)``). The direct sum includes any image whose
+panel can enter the exponential cutoff. Its search bounds cover both
+endpoints and the maximum displacement of the cubic from the chord.
+
+On a long segment, even the smooth correction can change rapidly over a
+distance of order ``L_d``. For nearby images the solver integrates
+``K_0`` in units of ``L_d`` using the
+[QG panel rule](contour_dynamics.md#QG-Kernel).
 
 ## SQG Periodic Decomposition
 
@@ -274,8 +293,8 @@ The energy diagnostic integrates a contour potential ``\Phi`` with
 ``\nabla^2\Phi`` proportional to the Green's function. Its Fourier
 coefficients decay two powers of ``|\mathbf k|`` faster than the Green's
 function's, but a plain truncated series still misses the high-``k`` energy of
-contours smaller than the cutoff scale. The periodic potentials are therefore
-Ewald split too, and are zero-mean:
+contours smaller than the cutoff scale. The package normally uses a zero-mean
+Ewald split for these potentials.
 
 - **Euler and QG**: ``\Phi = 4\pi\hat G`` with ``\hat G`` as above (``\kappa=0``
   for Euler, where ``P(u,0)=-E_2(u)``); QG with short ``L_d`` combines the direct
@@ -283,8 +302,25 @@ Ewald split too, and are zero-mean:
 - **SQG**: the real-space part of each image is neutralized, subtracting a
   Gaussian charge of the same total (carried in Fourier space instead), and the
   ``-\delta^2/(2r)`` tail of the softening is moved to Fourier space through
-  ``\operatorname{erf}(\alpha r)/r``. What remains decays fast enough that a
-  finite image block around the minimum image is exact and periodic.
+  ``\operatorname{erf}(\alpha r)/r``. The remaining tail decays as
+  ``\delta^4/(24r^3)``, so the image sum converges more slowly than the
+  Gaussian terms.
+
+For ``\delta \ge \min(L_x,L_y)/4``, the residual image error can exceed the
+softened SQG energy. In this regime the package evaluates the energy directly
+from the nonzero Fourier modes. With the unnormalized area transform
+``\Theta(\mathbf k)=\int_A \theta(\mathbf x)e^{-i\mathbf k\cdot\mathbf x}\,dA``,
+the energy is
+
+```math
+H_\delta=\frac{1}{2A}\sum_{\mathbf k\ne 0}
+\frac{e^{-\delta|\mathbf k|}}{|\mathbf k|}\,|\Theta(\mathbf k)|^2.
+```
+
+Green's theorem converts each area transform to a sum of exact straight-edge
+integrals. The cutoff on each axis keeps at least the fundamental mode and
+extends until the exponential is below roundoff. If the limit of 1024 modes
+per axis prevents this, the code warns that the long axis may be underresolved.
 
 A finite image block of a potential that grows like ``\log r``, which is what
 the unneutralized real-space SQG terms do, is not periodic: its value jumps

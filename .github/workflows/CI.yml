@@ -19,10 +19,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['1.10', '1.11', '1.12']
+        version: ['1.10', '1.11', '1.12', '1.13']
         os: [ubuntu-latest]
         include:
-          - version: '1.12'
+          - version: '1.13'
             os: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,14 +37,14 @@ jobs:
         run: julia --project=. -e 'using Pkg; Pkg.test(; test_args=["core", "numerical", "device", "performance"])'
 
   extensions:
-    # The three optional extensions are tested together through the
-    # `extensions` group, on the oldest and newest supported Julia versions.
+    # Cover the data and solver extensions on both releases. Exercise
+    # headless video recording on the newest supported Julia version.
     name: Julia ${{ matrix.version }} - extensions
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        version: ['1.10', '1.12']
+        version: ['1.10', '1.13']
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
@@ -57,6 +57,8 @@ jobs:
             using Pkg;
             Pkg.activate(; temp=true);
             Pkg.develop(path=pwd());
-            Pkg.add(["JLD2", "OrdinaryDiffEq", "RecordedArrays", "StaticArrays"]);
+            deps = ["JLD2", "OrdinaryDiffEq", "RecordedArrays", "StaticArrays"];
+            VERSION >= v"1.13" && push!(deps, "CairoMakie");
+            Pkg.add(deps);
             push!(ARGS, "extensions");
             include(joinpath(pwd(), "test", "runtests.jl"));'

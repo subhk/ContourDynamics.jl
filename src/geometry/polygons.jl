@@ -2,34 +2,37 @@
 
 function _raw_polygon_area(nodes::AbstractVector{SVector{2,T}},
                            wrap::SVector{2,T}=zero(SVector{2,T})) where {T}
-    n = length(nodes)
+    W = promote_type(T, Float64)
+    return _polygon_area(nodes, 1, length(nodes), SVector{2,W}(wrap))
+end
+
+# The same area check runs on host point vectors and packed device coordinates.
+@inline _polygon_node(nodes::AbstractVector, i) = @inbounds nodes[i]
+@inline _polygon_node(xy::Tuple, i) = @inbounds SVector(xy[1][i], xy[2][i])
+@inline _set_polygon_node!(nodes::AbstractVector, i, p) = (@inbounds nodes[i] = p)
+@inline function _set_polygon_node!(xy::Tuple, i, p)
+    @inbounds xy[1][i], xy[2][i] = p
+    return p
+end
+
+@inline function _polygon_area(nodes, off, n, wrap::SVector{2,T}) where {T}
     n < 3 && return zero(T)
-    origin = nodes[1]
+    origin = SVector{2,T}(_polygon_node(nodes, off))
     area = zero(T)
-    @inbounds for i in 1:n
-        point = nodes[i] - origin
-        nxt = (i < n ? nodes[i + 1] : nodes[1] + wrap) - origin
+    last = off + n - 1
+    @inbounds for i in off:last
+        point = _polygon_node(nodes, i) - origin
+        nxt = i < last ? _polygon_node(nodes, i + 1) - origin : wrap
         area += point[1] * nxt[2] - nxt[1] * point[2]
     end
     return area / 2
 end
 
-function _raw_polygon_scale2(nodes::AbstractVector{SVector{2,T}},
-                             wrap::SVector{2,T}=zero(SVector{2,T})) where {T}
-    isempty(nodes) && return zero(T)
-    origin = nodes[1]
-    scale = max(abs(wrap[1]), abs(wrap[2]))
-    @inbounds for point in nodes
-        relative = point - origin
-        scale = max(scale, abs(relative[1]), abs(relative[2]))
-    end
-    return scale * scale
-end
-
-@inline function _raw_polygon_area_tolerance(nodes::AbstractVector{SVector{2,T}},
-                                             wrap::SVector{2,T}=zero(SVector{2,T})) where {T}
-    return eps(T) * T(max(length(nodes), 1)) * _raw_polygon_scale2(nodes, wrap)
-end
+# Use the sizes of the actual products in the shoelace sum. A bound based
+# on the longest axis squared can classify a well-resolved strip as a line
+# merely because more vertices were inserted along one edge.
+@inline _area_error_scale(x, y, nx, ny) = abs(x * ny) + abs(nx * y)
+@inline _area_tolerance(scale::T) where {T} = 4eps(T) * scale
 
 function _raw_polygon_mean(nodes::AbstractVector{SVector{2,T}}) where {T}
     isempty(nodes) && return zero(SVector{2,T})
@@ -41,38 +44,102 @@ function _raw_polygon_mean(nodes::AbstractVector{SVector{2,T}}) where {T}
     return origin + relative_sum / length(nodes)
 end
 
-function _raw_polygon_centroid(nodes::AbstractVector{SVector{2,T}},
-                               wrap::SVector{2,T}=zero(SVector{2,T})) where {T}
+function _polygon_first_moments(nodes::AbstractVector{SVector{2,T}}, ::Type{W},
+                                wrap::SVector{2,T}=zero(SVector{2,T})) where {T,W}
     n = length(nodes)
-    n == 0 && return zero(SVector{2,T})
-    area = _raw_polygon_area(nodes, wrap)
-    if abs(area) <= _raw_polygon_area_tolerance(nodes, wrap)
-        return _raw_polygon_mean(nodes)
-    end
-
-    origin = nodes[1]
-    relative_moment = zero(SVector{2,T})
+    n < 3 && return zero(W), SVector{2,W}(_raw_polygon_mean(nodes)), zero(W)
+    origin = SVector{2,W}(nodes[1])
+    area2 = scale = zero(W)
+    relative_moment = zero(SVector{2,W})
     @inbounds for i in 1:n
         point = nodes[i] - origin
-        nxt = (i < n ? nodes[i + 1] : nodes[1] + wrap) - origin
+        nxt = i < n ? nodes[i + 1] - origin : SVector{2,W}(wrap)
         cross = point[1] * nxt[2] - nxt[1] * point[2]
+        area2 += cross
+        scale += _area_error_scale(point[1], point[2], nxt[1], nxt[2])
         relative_moment += (point + nxt) * cross
     end
-    inv6A = one(T) / (6 * area)
-    return origin + relative_moment * inv6A
+    area = area2 / 2
+    tol = _area_tolerance(scale)
+    ctr = abs(area) <= tol ? SVector{2,W}(_raw_polygon_mean(nodes)) :
+                            origin + relative_moment / (6 * area)
+    return area, ctr, tol
 end
 
-function _preserve_closed_area!(nodes::Vector{SVector{2,T}}, target_area::T) where {T}
+function _raw_polygon_centroid(nodes::AbstractVector{SVector{2,T}},
+                               wrap::SVector{2,T}=zero(SVector{2,T})) where {T}
+    _, ctr, _ = _polygon_first_moments(nodes, promote_type(T, Float64), wrap)
+    return SVector{2,T}(ctr)
+end
+
+# Check the actual output polygon after the correction. Allow summation
+# roundoff, but cap this allowance so even a long contour cannot accept
+# order-one area changes. A zero target must stay zero.
+@inline function _remesh_area_matches(target::W, actual::W, n::Int, ::Type{T}=W) where {W,T}
+    rtol = min(sqrt(eps(T)), T(8) * T(max(n, 4)) * eps(T))
+    return isfinite(target) && isfinite(actual) && abs(actual - target) <= rtol * abs(target)
+end
+
+# A centroid rescale can round away the last few bits of the area correction
+# on a translated mesh. Area is linear in any one coordinate, with derivative
+# (next_y - prev_y)/2 for x and (prev_x - next_x)/2 for y. Choose a free
+# coordinate by the residual *after* rounding, then check the full polygon.
+# Limit the move both to roundoff in the stored coordinates and to a small
+# fraction of either adjoining edge. Infeasible meshes still fall back.
+@inline function _accept_remesh_area!(nodes, corners, off, n, target::W, area::W) where {W}
+    # Area is accumulated in W. Both the allowed roundoff and the proposed
+    # replacement coordinates belong to the actual storage precision T.
+    T = eltype(_polygon_node(nodes, off))
+    _remesh_area_matches(target, area, n, T) && return true
+    n >= 3 && isfinite(target) && isfinite(area) && !iszero(target) &&
+        sign(target) == sign(area) || return false
+    last = off + n - 1
+    for _ in 1:2
+        residual = target - area
+        best_error, best_move = abs(residual), T(Inf)
+        best_index = 0
+        best_point = zero(SVector{2,T})
+        @inbounds for i in off:last
+            corners !== nothing && !iszero(corners[i]) && continue
+            p = _polygon_node(nodes, i)
+            a = _polygon_node(nodes, i == off ? last : i - 1)
+            b = _polygon_node(nodes, i == last ? off : i + 1)
+            before = max(abs(p[1] - a[1]), abs(p[2] - a[2]))
+            after = max(abs(p[1] - b[1]), abs(p[2] - b[2]))
+            scale = max(abs(p[1]), abs(p[2]), before, after)
+            limit = min(32eps(T) * scale, min(before, after) / 8)
+            for axis in 1:2
+                slope = (axis == 1 ? W(b[2]) - a[2] : W(a[1]) - b[1]) / 2
+                iszero(slope) && continue
+                candidate = T(p[axis] + residual / slope)
+                move = candidate - p[axis]
+                zero(T) < abs(move) <= limit || continue
+                err = abs(residual - slope * move)
+                if err < best_error || (err == best_error && abs(move) < best_move)
+                    best_error, best_move = err, abs(move)
+                    best_index = i
+                    best_point = axis == 1 ? SVector(candidate, p[2]) : SVector(p[1], candidate)
+                end
+            end
+        end
+        iszero(best_index) && return false
+        _set_polygon_node!(nodes, best_index, best_point)
+        area = _polygon_area(nodes, off, n, zero(SVector{2,W}))
+        _remesh_area_matches(target, area, n, T) && return true
+    end
+    return false
+end
+
+function _preserve_closed_area!(nodes::Vector{SVector{2,T}}, target_area::Real) where {T}
     # Remeshing changes node locations slightly. For closed contours, apply a
     # uniform centroid-centered rescale so the signed polygon area is preserved.
-    new_area = _raw_polygon_area(nodes)
-    area_tolerance = _raw_polygon_area_tolerance(nodes)
+    W = promote_type(T, Float64)
+    new_area, ctr, area_tolerance = _polygon_first_moments(nodes, W)
     (abs(target_area) <= area_tolerance || abs(new_area) <= area_tolerance) && return nodes
     sign(target_area) == sign(new_area) || return nodes
 
     scale = sqrt(abs(target_area / new_area))
-    abs(scale - one(T)) <= sqrt(eps(T)) && return nodes
-    ctr = _raw_polygon_centroid(nodes)
+    abs(scale - one(W)) <= 4eps(W) && return nodes
     @inbounds for i in eachindex(nodes)
         nodes[i] = ctr + scale * (nodes[i] - ctr)
     end
@@ -108,7 +175,7 @@ end
 
 function _preserve_closed_area_fixed_corners!(nodes::Vector{SVector{2,T}},
                                               corners::AbstractVector{Bool},
-                                              target_area::T) where {T}
+                                              target_area::Real) where {T}
     # Area-preserving rescale for contours with fixed surgery corners. The
     # corner-free path scales every node about the centroid, but that moves the
     # corners; here the corners must stay exactly put (they are reconnection
@@ -118,24 +185,23 @@ function _preserve_closed_area_fixed_corners!(nodes::Vector{SVector{2,T}},
     # keep d_i = 0 and therefore do not move at all.
     n = length(nodes)
     n < 3 && return nodes
-    A0 = _raw_polygon_area(nodes)
-    area_tolerance = _raw_polygon_area_tolerance(nodes)
+    W = promote_type(T, Float64)
+    A0, ctr, area_tolerance = _polygon_first_moments(nodes, W)
     abs(target_area) <= area_tolerance && return nodes
     abs(A0) <= area_tolerance && return nodes
     sign(target_area) == sign(A0) || return nodes
 
     rhs = target_area - A0
-    abs(rhs) <= sqrt(eps(T)) * abs(target_area) && return nodes  # already conserved
+    abs(rhs) <= 8eps(W) * abs(target_area) && return nodes
 
-    ctr = _raw_polygon_centroid(nodes)
-    B = zero(T)
-    C = zero(T)
+    B = zero(W)
+    C = zero(W)
     @inbounds for i in 1:n
         j = i < n ? i + 1 : 1
         pi = nodes[i]
         pj = nodes[j]
-        di = corners[i] ? zero(SVector{2,T}) : pi - ctr
-        dj = corners[j] ? zero(SVector{2,T}) : pj - ctr
+        di = corners[i] ? zero(SVector{2,W}) : pi - ctr
+        dj = corners[j] ? zero(SVector{2,W}) : pj - ctr
         B += _cross2(pi - ctr, dj) + _cross2(di, pj - ctr)
         C += _cross2(di, dj)
     end
@@ -143,8 +209,8 @@ function _preserve_closed_area_fixed_corners!(nodes::Vector{SVector{2,T}},
     C /= 2
 
     t = _smallest_quadratic_root(C, B, -rhs)
-    # Skip when the correction is ill-conditioned (no real root, or so large it
-    # would distort the geometry); a small unmeasured drift is safer than that.
+    # Leave an ill-conditioned candidate alone. The caller checks its area
+    # and can retain the original polygon without moving a fixed corner.
     (t === nothing || !isfinite(t) || abs(t) > T(1) / 2) && return nodes
 
     @inbounds for i in 1:n

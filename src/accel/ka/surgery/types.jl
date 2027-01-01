@@ -4,8 +4,10 @@
 # split across this directory: types (here), filaments, pairs, rewrite, remesh,
 # driver. The CPU implementation remains the reference contour model; these
 # helpers mirror its Table III surgery rules on flat device arrays. The public
-# GPU dispatch currently applies this backend to unbounded single-layer
-# problems.
+# `surgery!` methods for `GPU()` problems (driver.jl) run this backend for every
+# problem the `ContourProblem` / `MultiLayerContourProblem` constructors accept
+# on the GPU: unbounded and periodic domains, single-layer and (layer by
+# layer) multi-layer.
 
 struct FlatContourTopology{T<:AbstractFloat,
                            FA<:AbstractVector{T},

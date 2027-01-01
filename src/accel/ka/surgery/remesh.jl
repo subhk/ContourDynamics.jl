@@ -17,7 +17,7 @@ end
 # A span of (numerically) zero length cannot be resampled; like the CPU
 # `_resample_fixed_corner_path`, its original nodes are kept verbatim, so it
 # contributes exactly `current` segments.
-@inline _flat_degenerate_span(total_length) = total_length <= eps(typeof(total_length))
+@inline _flat_degenerate_span(total_length) = iszero(total_length)
 
 @inline function _flat_fixed_span_interval_count(total_length, q, current::Int,
                                                  μ, Δ_max)
@@ -31,10 +31,30 @@ end
     return max(1, n_intervals, target_intervals)
 end
 
+# Device twin of `_has_coincident_node`: whether any node other than `g` lies
+# at the same point as node `g`, within the stitch tolerance.
+@inline function _flat_has_coincident_node(x, y, g, total_nodes, δ, periodic, Lx, Ly)
+    px = x[g]
+    py = y[g]
+    tol = _flat_stitch_tolerance(px, py, δ)
+    tol2 = tol * tol
+    found = false
+    @inbounds for h in 1:total_nodes
+        if h != g
+            found |= _flat_within_tolerance(px - x[h], py - y[h], tol2,
+                                            periodic, Lx, Ly)
+        end
+    end
+    return found
+end
+
+# Reads only coordinates besides its own flag, so the in-place update of
+# `corners` does not depend on workitem order.
 @kernel function _demote_obtuse_state_corners_kernel!(corners, x, y, wrapx,
                                                       wrapy, offsets, lengths,
                                                       contour_of_node,
-                                                      local_index, total_nodes)
+                                                      local_index, total_nodes,
+                                                      δ, periodic, Lx, Ly)
     g = @index(Global)
     if g <= total_nodes && !iszero(corners[g])
         ci = contour_of_node[g]
@@ -52,13 +72,14 @@ end
             vprev_y = prev_y - curr_y
             vnext_x = next_x - curr_x
             vnext_y = next_y - curr_y
-            # Like the CPU `_demote_obtuse_corners!`, a corner flanked by a
-            # degenerate (sub-eps) segment has no defined angle and is kept.
-            ε = eps(typeof(curr_x))
             l_prev = sqrt(vprev_x * vprev_x + vprev_y * vprev_y)
             l_next = sqrt(vnext_x * vnext_x + vnext_y * vnext_y)
-            if l_prev > ε && l_next > ε &&
-               vprev_x * vnext_x + vprev_y * vnext_y < zero(curr_x)
+            # The two coincident nodes of a reconnection stitch keep their
+            # labels (see the CPU `_demote_obtuse_corners`).
+            if _resolved_corner_angle(l_prev, l_next) &&
+               vprev_x * vnext_x + vprev_y * vnext_y < zero(curr_x) &&
+               !_flat_has_coincident_node(x, y, g, total_nodes, δ,
+                                          periodic, Lx, Ly)
                 corners[g] = UInt8(0)
             end
         end
@@ -67,7 +88,7 @@ end
 
 @kernel function _promote_high_curvature_state_corners_kernel!(
     out_corners, corners, x, y, wrapx, wrapy, offsets, lengths,
-    δ, ncontours)
+    δ, μ, ncontours)
     ci = @index(Global)
     if ci <= ncontours
         off = offsets[ci]
@@ -76,7 +97,20 @@ end
             g = off + li - 1
             out_corners[g] = corners[g]
         end
+        # Like the CPU `_promote_high_curvature_corners`, a closed contour
+        # below the remeshing resolution (perimeter under 4μ) is not labelled.
+        # Same summation order as `_contour_perimeter`.
+        perimeter = zero(δ)
         if n >= 3 && iszero(wrapx[ci]) && iszero(wrapy[ci])
+            @inbounds for li in 1:n
+                g = off + li - 1
+                gn = li == n ? off : g + 1
+                dx = x[gn] - x[g]
+                dy = y[gn] - y[g]
+                perimeter += sqrt(dx * dx + dy * dy)
+            end
+        end
+        if n >= 3 && iszero(wrapx[ci]) && iszero(wrapy[ci]) && !(perimeter < 4 * μ)
             @inbounds for li in 1:n
                 g = off + li - 1
                 iszero(out_corners[g]) || continue
@@ -106,26 +140,35 @@ end
     end
 end
 
-function _demote_obtuse_corners!(state::DeviceContourState,
-                                 dev::AbstractDevice=CPU())
+function _demote_obtuse_corners!(state::DeviceContourState{T}, δ,
+                                 domain::AbstractDomain,
+                                 dev::AbstractDevice=CPU()) where {T}
     total_nodes = length(state.x)
     total_nodes == 0 && return state
+    periodic, Lx, Ly = _flat_surgery_domain(domain, T)
     @_ka_launch dev total_nodes _demote_obtuse_state_corners_kernel!(
         state.corners, state.x, state.y, state.wrapx, state.wrapy,
         state.offsets, state.lengths, state.contour_of_node,
-        state.local_index, total_nodes)
+        state.local_index, total_nodes, T(δ), periodic, Lx, Ly)
     return state
 end
+_demote_obtuse_corners!(state::DeviceContourState{T},
+                        dev::AbstractDevice=CPU()) where {T} =
+    _demote_obtuse_corners!(state, zero(T), UnboundedDomain(), dev)
 
-function _promote_high_curvature_corners!(state::DeviceContourState{T}, δ,
-                                          dev::AbstractDevice=CPU()) where {T}
+_promote_high_curvature_corners!(state::DeviceContourState{T}, δ,
+                                 dev::AbstractDevice=CPU()) where {T} =
+    _promote_high_curvature_corners!(state, δ, zero(T), dev)
+
+function _promote_high_curvature_corners!(state::DeviceContourState{T}, δ, μ,
+                                          dev::AbstractDevice) where {T}
     total_nodes = length(state.x)
     out_corners = device_zeros(dev, UInt8, total_nodes)
     ncontours = length(state.lengths)
     if ncontours > 0
         @_ka_launch dev ncontours _promote_high_curvature_state_corners_kernel!(
             out_corners, state.corners, state.x, state.y, state.wrapx,
-            state.wrapy, state.offsets, state.lengths, T(δ), ncontours)
+            state.wrapy, state.offsets, state.lengths, T(δ), T(μ), ncontours)
     end
     state.corners = out_corners
     return state
@@ -163,8 +206,8 @@ end
                                              lengths, corners, ci, li)
             signed_curvatures[g] = κ
             abs_curvatures[g] = abs(κ)
-            ox = x[off]
-            oy = y[off]
+            ox = eltype(area_part)(x[off])
+            oy = eltype(area_part)(y[off])
             px = ax - ox
             py = ay - oy
             next_x = bx - ox
@@ -193,7 +236,7 @@ end
                                               contour_of_node, seg_midx,
                                               seg_midy, seg_weight,
                                               abs_curvatures, perimeters, μ,
-                                              Δ_max, total_nodes)
+                                              Δ_max, domain, total_nodes)
     g = @index(Global)
     if g <= total_nodes
         ci = contour_of_node[g]
@@ -210,8 +253,7 @@ end
         @inbounds for sg in 1:total_nodes
             w = seg_weight[sg]
             iszero(w) && continue
-            dx = xj - seg_midx[sg]
-            dy = yj - seg_midy[sg]
+            dx, dy = _min_image(SVector(xj - seg_midx[sg], yj - seg_midy[sg]), domain)
             d2 = max(dx * dx + dy * dy, d2_floor)
             weight = w / d2
             denominator += weight
@@ -306,7 +348,7 @@ end
                                          seg_lengths, perimeters,
                                          in_pv, in_wrapx, in_wrapy,
                                          offsets, lengths, μ, Δ_max,
-                                         ncontours)
+                                         periodic, ncontours)
     ci = @index(Global)
     if ci <= ncontours
         off = offsets[ci]
@@ -318,13 +360,15 @@ end
         out_wrapx[ci] = in_wrapx[ci]
         out_wrapy[ci] = in_wrapy[ci]
 
-        fixed_corners = has_corner && iszero(in_wrapx[ci]) && iszero(in_wrapy[ci])
-        if n < 3
-            # Like the CPU `remesh`, contours too short to define a curve
-            # (possible for spanning contours) are copied unchanged.
+        spanning = !iszero(in_wrapx[ci]) || !iszero(in_wrapy[ci])
+        if n == 2 && periodic && spanning
+            remesh_mode[ci] = UInt8(3)
+            out_lengths[ci] = _straight_intervals(seg_lengths[off], Δ_max) +
+                              _straight_intervals(seg_lengths[off + 1], Δ_max)
+        elseif n < 3
             remesh_mode[ci] = UInt8(2)
             out_lengths[ci] = n
-        elseif fixed_corners
+        elseif has_corner
             total_out = 0
             first_corner = 0
             prev_corner = 0
@@ -383,9 +427,7 @@ end
         elseif _flat_degenerate_span(perimeters[ci])
             # A closed contour of (numerically) zero perimeter cannot be
             # resampled; the CPU `_resample_closed_weighted` returns its nodes
-            # unchanged. No corners can reach this branch (a non-spanning
-            # cornered contour takes the fixed-corner path and a spanning one
-            # has perimeter >= |wrap| > 0), so a plain copy matches.
+            # unchanged. Cornered contours took the fixed-corner path above.
             remesh_mode[ci] = UInt8(2)
             out_lengths[ci] = n
         else
@@ -396,13 +438,11 @@ end
     end
 end
 
-@inline function _flat_cubic_point_xy(ax, ay, bx, by, κa, κb, p)
-    tx = bx - ax
-    ty = by - ay
-    e = sqrt(tx * tx + ty * ty)
-    e <= eps(typeof(e)) && return ax, ay
-    sx, sy, _, _ = _cubic_point_tangent_scalar(ax, ay, bx, by, κa, κb, p)
-    return sx, sy
+# Remesh point on a segment; shares `_remesh_cubic_point_scalar` with the CPU
+# `_point_at_weighted_measure`, including the bulge taper for edges longer
+# than Δ_max.
+@inline function _flat_cubic_point_xy(ax, ay, bx, by, κa, κb, p, Δ_max)
+    return _remesh_cubic_point_scalar(ax, ay, bx, by, κa, κb, p, Δ_max)
 end
 
 @kernel function _materialize_remesh_outputs_kernel!(out_x, out_y, out_corners,
@@ -426,7 +466,20 @@ end
         corner = UInt8(0)
         written = false
 
-        if remesh_mode[ci] == UInt8(2)
+        if remesh_mode[ci] == UInt8(3)
+            first_count = _straight_intervals(seg_lengths[off], Δ_max)
+            first_edge = out_local <= first_count
+            start = first_edge ? off : off + 1
+            j = first_edge ? out_local - 1 : out_local - first_count - 1
+            count = first_edge ? first_count : out_lengths[ci] - first_count
+            t = eltype(x)(j) / count
+            bx = first_edge ? x[off + 1] : x[off] + wrapx[ci]
+            by = first_edge ? y[off + 1] : y[off] + wrapy[ci]
+            ox = x[start] + t * (bx - x[start])
+            oy = y[start] + t * (by - y[start])
+            corner = iszero(j) ? corners[start] : UInt8(0)
+            written = true
+        elseif remesh_mode[ci] == UInt8(2)
             in_g = off + out_local - 1
             ox = x[in_g]
             oy = y[in_g]
@@ -508,10 +561,11 @@ end
                 # does. `remaining <= chosen_segments`, so this never reaches
                 # the span's closing corner.
                 li = chosen_start + remaining - 1
-                li > n && (li -= n)
+                shifted = li > n
+                shifted && (li -= n)
                 in_g = off + li - 1
-                ox = x[in_g]
-                oy = y[in_g]
+                ox = shifted ? x[in_g] + wrapx[ci] : x[in_g]
+                oy = shifted ? y[in_g] + wrapy[ci] : y[in_g]
                 corner = UInt8(1)
                 written = true
             elseif remaining == 1
@@ -534,10 +588,17 @@ end
                         p = min(max(p, zero(p)), one(p))
                         next_li = seg < n ? seg + 1 : 1
                         next_g = off + next_li - 1
-                        ox, oy = _flat_cubic_point_xy(x[in_g], y[in_g],
-                                                      x[next_g], y[next_g],
+                        # The closing span crosses the stored seam once.
+                        # Move its tail into the image of the closing corner.
+                        shifted = seg < chosen_start
+                        ax = shifted ? x[in_g] + wrapx[ci] : x[in_g]
+                        ay = shifted ? y[in_g] + wrapy[ci] : y[in_g]
+                        bx = shifted || seg == n ? x[next_g] + wrapx[ci] : x[next_g]
+                        by = shifted || seg == n ? y[next_g] + wrapy[ci] : y[next_g]
+                        ox, oy = _flat_cubic_point_xy(ax, ay, bx, by,
                                                       signed_curvatures[in_g],
-                                                      signed_curvatures[next_g], p)
+                                                      signed_curvatures[next_g], p,
+                                                      Δ_max)
                         corner = UInt8(0)
                         written = true
                         break
@@ -579,7 +640,7 @@ end
             by = seg < n ? y[next_g] : y[off] + wrapy[ci]
             ox, oy = _flat_cubic_point_xy(ax, ay, bx, by,
                                           signed_curvatures[in_g],
-                                          signed_curvatures[next_g], p)
+                                          signed_curvatures[next_g], p, Δ_max)
             corner = UInt8(0)
         end
 
@@ -590,7 +651,7 @@ end
 end
 
 # Per-output-node polygon partials (relative to the contour's first node):
-# cross product, centroid numerators, coordinate sums, and coordinate scale.
+# cross product, centroid numerators, coordinate sums, and area error scale.
 @kernel function _remesh_output_node_moments_kernel!(cross_part, cx_part, cy_part,
                                                      sx_part, sy_part, scale_part,
                                                      out_x, out_y, out_offsets,
@@ -603,19 +664,22 @@ end
             off = out_offsets[ci]
             n = out_lengths[ci]
             ng = g - off + 1 < n ? g + 1 : off
-            ox = out_x[off]
-            oy = out_y[off]
+            ox = eltype(cross_part)(out_x[off])
+            oy = eltype(cross_part)(out_y[off])
             px = out_x[g] - ox
             py = out_y[g] - oy
             next_x = out_x[ng] - ox
             next_y = out_y[ng] - oy
             cross = px * next_y - next_x * py
             cross_part[g] = cross
-            cx_part[g] = (px + next_x) * cross
-            cy_part[g] = (py + next_y) * cross
-            sx_part[g] = px
-            sy_part[g] = py
-            scale_part[g] = max(abs(px), abs(py))
+            # The post-correction acceptance check only needs signed area.
+            if cx_part !== nothing
+                cx_part[g] = (px + next_x) * cross
+                cy_part[g] = (py + next_y) * cross
+                sx_part[g] = px
+                sy_part[g] = py
+                scale_part[g] = _area_error_scale(px, py, next_x, next_y)
+            end
         end
     end
 end
@@ -650,7 +714,7 @@ end
         end
 
         area = area2 / 2
-        area_tolerance = eps(T) * T(n) * scale * scale
+        area_tolerance = _area_tolerance(scale)
         out_area[ci] = area
         out_area_tolerance[ci] = area_tolerance
         if abs(area) <= area_tolerance
@@ -681,7 +745,7 @@ end
                abs(current) > out_area_tolerance[ci] &&
                ((target > zero(target)) == (current > zero(current)))
                 scale = sqrt(abs(target / current))
-                if abs(scale - one(scale)) > sqrt(eps(typeof(scale)))
+                if abs(scale - one(scale)) > 4 * eps(typeof(scale))
                     cx = out_centroid_x[ci]
                     cy = out_centroid_y[ci]
                     out_x[g] = cx + scale * (out_x[g] - cx)
@@ -730,7 +794,7 @@ end
     g = @index(Global)
     if g <= total_out_nodes
         @inbounds begin
-            T = eltype(out_x)
+            T = eltype(B_part)
             ci = out_node_contour[g]
             off = out_offsets[ci]
             n = out_lengths[ci]
@@ -774,7 +838,7 @@ end
                abs(A0) > out_area_tolerance[ci] &&
                ((target > zero(target)) == (A0 > zero(A0)))
                 rhs = target - A0
-                if abs(rhs) > sqrt(eps(T)) * abs(target)
+                if abs(rhs) > T(8) * eps(T) * abs(target)
                     n = out_lengths[ci]
                     last = out_offsets[ci] + n - 1
                     @inbounds B = n > 0 ? B_scan[last] : zero(T)
@@ -807,8 +871,42 @@ end
     end
 end
 
-function _device_remesh_supported(contours::Vector{PVContour{T}}) where {T}
+# Reuse the mode buffer as the rejection mask after all corrections. The
+# proposed buffer can be shorter than the input, so a rejection may require
+# new offsets even if only one contour could not be remeshed.
+@kernel function _check_remesh_area_kernel!(reject, area_scan, target_area,
+                                            offsets, lengths, wrapx, wrapy,
+                                            x, y, corners, ncontours)
+    ci = @index(Global)
+    if ci <= ncontours
+        n = lengths[ci]
+        check = reject[ci] != UInt8(2) && n > 0 && iszero(wrapx[ci]) && iszero(wrapy[ci])
+        # One work item owns the entire contour for the rare roundoff retry.
+        reject[ci] = UInt8(check && !_accept_remesh_area!(
+            (x, y), corners, offsets[ci], n, target_area[ci], area_scan[offsets[ci] + n - 1] / 2))
+    end
+end
+
+@kernel function _select_remesh_nodes_kernel!(x, y, corners, offsets, node_contour,
+                                             reject, old_x, old_y, old_corners, old_offsets,
+                                             new_x, new_y, new_corners, new_offsets, total)
+    g = @index(Global)
+    if g <= total
+        ci = node_contour[g]
+        i = g - offsets[ci]
+        if !iszero(reject[ci])
+            j = old_offsets[ci] + i
+            x[g], y[g], corners[g] = old_x[j], old_y[j], old_corners[j]
+        else
+            j = new_offsets[ci] + i
+            x[g], y[g], corners[g] = new_x[j], new_y[j], new_corners[j]
+        end
+    end
+end
+
+function _device_remesh_supported(contours::Vector{PVContour{T}}, domain) where {T}
     @inbounds for c in contours
+        nnodes(c) == 2 && is_spanning(c) && domain isa PeriodicDomain && continue
         nnodes(c) < 3 && return false
     end
     return true
@@ -816,7 +914,8 @@ end
 
 function _device_remesh_outputs(flat::FlatContourTopology{T},
                                 params::SurgeryParams,
-                                dev::AbstractDevice=CPU()) where {T}
+                                dev::AbstractDevice=CPU();
+                                domain::AbstractDomain=UnboundedDomain()) where {T}
     ncontours = _flat_ncontours(flat)
     total_nodes = _flat_nnodes(flat)
     if ncontours == 0 || total_nodes == 0
@@ -833,7 +932,10 @@ function _device_remesh_outputs(flat::FlatContourTopology{T},
     seg_midx = device_zeros(dev, T, total_nodes)
     seg_midy = device_zeros(dev, T, total_nodes)
     seg_weight = device_zeros(dev, T, total_nodes)
-    area_part = device_zeros(dev, T, total_nodes)
+    # Keep the same precision as the host polygon integrals throughout
+    # both segmented scans and the area correction. Nodes stay in T.
+    W = promote_type(T, Float64)
+    area_part = device_zeros(dev, W, total_nodes)
     @_ka_launch dev total_nodes _remesh_input_geometry_kernel!(
         seg_lengths, signed_curvatures, abs_curvatures, seg_midx, seg_midy,
         seg_weight, area_part,
@@ -842,13 +944,13 @@ function _device_remesh_outputs(flat::FlatContourTopology{T},
         flat.corners, total_nodes)
 
     # Scratch for the node→contour segmented reductions (reused per stage).
-    scan_a = ntuple(_ -> device_zeros(dev, T, total_nodes), 2)
-    scan_b = ntuple(_ -> device_zeros(dev, T, total_nodes), 2)
+    scan_a = (device_zeros(dev, T, total_nodes), device_zeros(dev, W, total_nodes))
+    scan_b = (device_zeros(dev, T, total_nodes), device_zeros(dev, W, total_nodes))
     perim_scan, area_scan = _device_segmented_scan(
         (seg_lengths, area_part), scan_a, scan_b, flat.contour_of_node,
         total_nodes, (+, +), dev)
     perimeters = device_zeros(dev, T, ncontours)
-    target_area = device_zeros(dev, T, ncontours)
+    target_area = device_zeros(dev, W, ncontours)
     @_ka_launch dev ncontours _remesh_contour_geometry_kernel!(
         perimeters, target_area, perim_scan, area_scan, flat.offsets,
         flat.lengths, ncontours)
@@ -857,10 +959,10 @@ function _device_remesh_outputs(flat::FlatContourTopology{T},
     @_ka_launch dev total_nodes _remesh_node_density_kernel!(
         node_density_curvatures, flat.x, flat.y, flat.contour_of_node,
         seg_midx, seg_midy, seg_weight, abs_curvatures, perimeters,
-        T(params.μ), T(params.Δ_max), total_nodes)
+        T(params.μ), T(params.Δ_max), domain, total_nodes)
 
     raw_densities = device_zeros(dev, T, total_nodes)
-    raw_weighted = area_part   # input partial no longer needed; reuse
+    raw_weighted = seg_weight   # density weights no longer needed
     density_scale = device_zeros(dev, T, ncontours)
     @_ka_launch dev total_nodes _remesh_raw_density_kernel!(
         raw_densities, raw_weighted, flat.x, flat.offsets, flat.lengths,
@@ -875,7 +977,7 @@ function _device_remesh_outputs(flat::FlatContourTopology{T},
 
     densities = device_zeros(dev, T, total_nodes)
     measure_part = device_zeros(dev, T, total_nodes)
-    corner_part = raw_weighted
+    corner_part = area_part
     @_ka_launch dev total_nodes _remesh_density_measure_kernel!(
         densities, measure_part, corner_part, raw_densities, density_scale,
         seg_lengths, flat.corners, flat.contour_of_node, T(params.μ),
@@ -897,7 +999,7 @@ function _device_remesh_outputs(flat::FlatContourTopology{T},
         q_measure, out_lengths, remesh_mode, out_pv, out_wrapx, out_wrapy,
         measure_scan, corner_scan, densities, flat.corners, seg_lengths,
         perimeters, flat.pv, flat.wrapx, flat.wrapy, flat.offsets,
-        flat.lengths, T(params.μ), T(params.Δ_max), ncontours)
+        flat.lengths, T(params.μ), T(params.Δ_max), domain isa PeriodicDomain, ncontours)
 
     out_offsets = device_zeros(dev, Int, ncontours)
     total_store = device_zeros(dev, Int, 1)
@@ -919,19 +1021,19 @@ function _device_remesh_outputs(flat::FlatContourTopology{T},
         densities, measure_start, q_measure, remesh_mode, flat.corners,
         T(params.μ), T(params.Δ_max), total_out_nodes)
 
-    moment_parts = ntuple(_ -> device_zeros(dev, T, total_out_nodes), 6)
-    out_scan_a = ntuple(_ -> device_zeros(dev, T, total_out_nodes), 6)
-    out_scan_b = ntuple(_ -> device_zeros(dev, T, total_out_nodes), 6)
+    moment_parts = ntuple(_ -> device_zeros(dev, W, total_out_nodes), 6)
+    out_scan_a = ntuple(_ -> device_zeros(dev, W, total_out_nodes), 6)
+    out_scan_b = ntuple(_ -> device_zeros(dev, W, total_out_nodes), 6)
     @_ka_launch dev total_out_nodes _remesh_output_node_moments_kernel!(
         moment_parts..., out_x, out_y, out_offsets, out_lengths,
         out_node_contour, total_out_nodes)
     moment_scans = _device_segmented_scan(
         moment_parts, out_scan_a, out_scan_b, out_node_contour,
-        total_out_nodes, (+, +, +, +, +, max), dev)
-    out_area = device_zeros(dev, T, ncontours)
-    out_centroid_x = device_zeros(dev, T, ncontours)
-    out_centroid_y = device_zeros(dev, T, ncontours)
-    out_area_tolerance = device_zeros(dev, T, ncontours)
+        total_out_nodes, (+, +, +, +, +, +), dev)
+    out_area = device_zeros(dev, W, ncontours)
+    out_centroid_x = device_zeros(dev, W, ncontours)
+    out_centroid_y = device_zeros(dev, W, ncontours)
+    out_area_tolerance = device_zeros(dev, W, ncontours)
     @_ka_launch dev ncontours _remesh_output_moments_kernel!(
         out_area, out_centroid_x, out_centroid_y, out_area_tolerance,
         moment_scans..., out_x, out_y, out_offsets, out_lengths, ncontours)
@@ -948,7 +1050,7 @@ function _device_remesh_outputs(flat::FlatContourTopology{T},
     B_scan, C_scan = _device_segmented_scan(
         (B_part, C_part), out_scan_a[1:2], out_scan_b[1:2], out_node_contour,
         total_out_nodes, (+, +), dev)
-    corner_area_step = device_zeros(dev, T, ncontours)
+    corner_area_step = device_zeros(dev, W, ncontours)
     @_ka_launch dev ncontours _remesh_corner_area_step_kernel!(
         corner_area_step, target_area, out_area, out_area_tolerance,
         B_scan, C_scan, out_offsets, out_lengths, out_wrapx, out_wrapy,
@@ -957,27 +1059,60 @@ function _device_remesh_outputs(flat::FlatContourTopology{T},
         out_x, out_y, out_node_contour, out_centroid_x, out_centroid_y,
         out_corners, corner_area_step, total_out_nodes)
 
+    # Sum the actual polygon after rounding the corrected coordinates. Reuse
+    # the scan scratch and repack on the device only if a contour failed.
+    @_ka_launch dev total_out_nodes _remesh_output_node_moments_kernel!(
+        moment_parts[1], nothing, nothing, nothing, nothing, nothing,
+        out_x, out_y, out_offsets, out_lengths, out_node_contour, total_out_nodes)
+    corrected, = _device_segmented_scan(
+        moment_parts[1:1], out_scan_a[1:1], out_scan_b[1:1], out_node_contour,
+        total_out_nodes, (+,), dev)
+    reject = remesh_mode
+    @_ka_launch dev ncontours _check_remesh_area_kernel!(
+        reject, corrected, target_area, out_offsets, out_lengths, out_wrapx, out_wrapy,
+        out_x, out_y, out_corners, ncontours)
+    if any(!iszero, reject)
+        out_lengths .= ifelse.(iszero.(reject), out_lengths, flat.lengths)
+        offsets = device_zeros(dev, Int, ncontours)
+        @_ka_launch dev ncontours _prefix_lengths_kernel!(
+            offsets, total_store, out_lengths, ncontours)
+        total = to_cpu(total_store)[1]
+        ci = device_zeros(dev, Int, total)
+        @_ka_launch dev ncontours _out_node_contour_kernel!(ci, offsets, out_lengths, ncontours)
+        x = device_zeros(dev, T, total)
+        y = device_zeros(dev, T, total)
+        corners = device_zeros(dev, UInt8, total)
+        @_ka_launch dev total _select_remesh_nodes_kernel!(
+            x, y, corners, offsets, ci, reject, flat.x, flat.y, flat.corners, flat.offsets,
+            out_x, out_y, out_corners, out_offsets, total)
+        return DeviceRewriteOutputs(x, y, out_pv, out_wrapx, out_wrapy,
+                                    offsets, out_lengths, corners)
+    end
+
     return DeviceRewriteOutputs(out_x, out_y, out_pv, out_wrapx, out_wrapy,
                                 out_offsets, out_lengths, out_corners)
 end
 
 function _device_remesh_outputs(contours::Vector{PVContour{T}},
                                 params::SurgeryParams,
-                                dev::AbstractDevice=CPU()) where {T}
-    _device_remesh_supported(contours) || return nothing
-    return _device_remesh_outputs(_pack_flat_topology(contours, dev), params, dev)
+                                dev::AbstractDevice=CPU();
+                                domain::AbstractDomain=UnboundedDomain()) where {T}
+    _device_remesh_supported(contours, domain) || return nothing
+    return _device_remesh_outputs(_pack_flat_topology(contours, dev), params, dev; domain)
 end
 
 function _device_remesh_outputs(state::DeviceContourState{T},
                                 params::SurgeryParams,
-                                dev::AbstractDevice=CPU()) where {T}
-    return _device_remesh_outputs(_flat_topology(state, dev), params, dev)
+                                dev::AbstractDevice=CPU();
+                                domain::AbstractDomain=UnboundedDomain()) where {T}
+    return _device_remesh_outputs(_flat_topology(state, dev), params, dev; domain)
 end
 
 function _device_remesh_contours(contours::Vector{PVContour{T}},
                                  params::SurgeryParams,
-                                 dev::AbstractDevice=CPU()) where {T}
-    outputs = _device_remesh_outputs(contours, params, dev)
+                                 dev::AbstractDevice=CPU();
+                                 domain::AbstractDomain=UnboundedDomain()) where {T}
+    outputs = _device_remesh_outputs(contours, params, dev; domain)
     outputs === nothing && return nothing
     return _unpack_rewrite_outputs(outputs)
 end

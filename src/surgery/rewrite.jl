@@ -1,15 +1,19 @@
 # surgery/rewrite.jl — CPU surgery stage.
 
 """
-    reconnect!(contours, close_pairs[, domain])
+    reconnect!(contours, close_pairs[, domain]; δ=Inf)
 
 Perform contour reconnection for identified close segment pairs.
 Same contour pairs split. Different-contour pairs merge only after
 `find_close_segments` has enforced Dritschel's compatible-interior-vorticity
-condition.
+condition. When `δ` is supplied, each chosen stitch endpoint must be
+strictly closer than `δ` to the opposite edge. Skip pairs without such an
+endpoint.
 
-Each sub-contour produced by a split contains both pinch-point nodes as
-its first and last vertices, ensuring a well-formed closing segment.
+A split inserts one stitch node at the contact, so the pinch point is held by
+two coincident nodes. Each daughter keeps exactly one of them, as its first
+node and labelled as a corner; its closing segment runs from its last node back
+to that corner, so no zero-length edge is retained.
 Split daughters and merged contours keep the traversal direction of the parent
 nodes. A split that traps outside fluid therefore yields a clockwise daughter,
 the inner boundary of the region it encloses, and a merge never reverses one
@@ -23,7 +27,7 @@ of its contours, which would flip the sign of the PV region it bounds.
 """
 function reconnect!(contours::Vector{PVContour{T}},
                 close_pairs::Vector{Tuple{Int,Int,Int,Int}},
-                domain::AbstractDomain=UnboundedDomain()) where {T}
+                domain::AbstractDomain=UnboundedDomain(); δ=T(Inf)) where {T}
 
     isempty(close_pairs) && return
     selected_pairs = _select_reconnection_pairs(contours, close_pairs, domain)
@@ -38,7 +42,7 @@ function reconnect!(contours::Vector{PVContour{T}},
     for (ci, i, cj, j) in selected_pairs
         ci != cj && continue
         ci in used && continue
-        _reconnect_split!(contours, ci, i, j, domain)
+        _reconnect_split!(contours, ci, i, j, domain, T(δ)^2)
         push!(used, ci)
     end
 
@@ -55,18 +59,20 @@ function reconnect!(contours::Vector{PVContour{T}},
     end
     sort!(merge_pairs, by=p -> p[3], rev=true)
     for (ci, i, cj, j) in merge_pairs
-        _reconnect_merge!(contours, ci, i, cj, j, domain)
+        _reconnect_merge!(contours, ci, i, cj, j, domain, T(δ)^2)
     end
 end
 
 function _reconnect_split!(contours::Vector{PVContour{T}}, ci::Int, i::Int, j::Int,
-                        domain::AbstractDomain=UnboundedDomain()) where {T}
+                        domain::AbstractDomain=UnboundedDomain(), cutoff2=T(Inf)) where {T}
     c = contours[ci]
     if is_spanning(c)
         @warn "_reconnect_split!: called on spanning contour $ci — skipped" maxlog=5
         return
     end
-    _, node_idx, seg_idx, stitch_point = _best_node_segment_contact(c, i, c, j, domain)
+    contact = _best_node_segment_contact(c, i, c, j, domain, cutoff2)
+    contact === nothing && return
+    _, node_idx, seg_idx, stitch_point = contact
     # Add the chosen contact node before slicing the parent loop into two
     # daughters. The original endpoint and the inserted copy become the two
     # sides of the pinch point.
@@ -99,7 +105,7 @@ function _reconnect_split!(contours::Vector{PVContour{T}}, ci::Int, i::Int, j::I
 end
 
 function _reconnect_merge!(contours::Vector{PVContour{T}}, ci::Int, i::Int, cj::Int, j::Int,
-                           domain::AbstractDomain=UnboundedDomain()) where {T}
+                           domain::AbstractDomain=UnboundedDomain(), cutoff2=T(Inf)) where {T}
     c1 = contours[ci]
     c2 = contours[cj]
 
@@ -107,25 +113,15 @@ function _reconnect_merge!(contours::Vector{PVContour{T}}, ci::Int, i::Int, cj::
     # antiparallel whatever the global orientations (a clockwise hole boundary
     # merging with a counter-clockwise patch included), and stitching the two
     # loops in their own traversal directions yields a consistent contour.
-    c2_nodes = c2.nodes
-    c2_corners = copy(c2.corners)
-    j_seg = j
-    c2_eff = c2
-
-    # For periodic domains, shift c2 into the image closest to the contact
-    # point on c1 BEFORE choosing the stitch node. The stitch node is a copy of
-    # an existing endpoint, so computing the shift after insertion would always
-    # compare that point against its own copy and return zero, leaving the two
-    # halves of the merged polygon in different periodic frames.
-    shift = _periodic_merge_shift(c1.nodes[i], c2_nodes[j_seg], domain)
-    if !iszero(shift)
-        c2_nodes = [n + shift for n in c2_nodes]
-        c2_eff = PVContour(c2_nodes, c2_eff.pv, c2_eff.wrap, c2_corners)
-    end
-
-    node_from_c1, node_idx, seg_idx, stitch_point = _best_node_segment_contact(c1, i, c2_eff, j_seg, domain)
+    # Use the same image when choosing the stitch and translating the loop.
+    shift = _periodic_merge_shift(c1, i, c2, j, domain)
+    contact = _best_node_segment_contact(c1, i, c2, j, shift, cutoff2)
+    contact === nothing && return
+    node_from_c1, node_idx, seg_idx, stitch_point = contact
     c1_nodes = c1.nodes
     c1_corners = copy(c1.corners)
+    c2_nodes = iszero(shift) ? c2.nodes : [n + shift for n in c2.nodes]
+    c2_corners = copy(c2.corners)
 
     # Only one contour needs an inserted node: the other contour already owns
     # the endpoint that best represents the node-to-segment contact.
@@ -159,9 +155,14 @@ function _reconnect_merge!(contours::Vector{PVContour{T}}, ci::Int, i::Int, cj::
     deleteat!(contours, cj)
 end
 
-@inline _periodic_merge_shift(::SVector{2,T}, ::SVector{2,T}, ::UnboundedDomain) where {T} = zero(SVector{2,T})
-@inline function _periodic_merge_shift(ref::SVector{2,T}, pt::SVector{2,T},
-                                        domain::PeriodicDomain{T}) where {T}
-    raw = ref - pt
-    return raw - _min_image(raw, domain)
+@inline _periodic_merge_shift(::PVContour{T}, i, c2, j, ::UnboundedDomain) where {T} =
+    zero(SVector{2,T})
+
+@inline function _periodic_merge_shift(c1::PVContour{T}, i, c2::PVContour{T}, j,
+                                       domain::PeriodicDomain{T}) where {T}
+    a1, b1 = c1.nodes[i], next_node(c1, i)
+    a2, b2 = c2.nodes[j], next_node(c2, j)
+    shift = _flat_merge_shift(a1[1], a1[2], b1[1], b1[2],
+                              a2[1], a2[2], b2[1], b2[2], domain.Lx, domain.Ly)
+    return SVector{2,T}(shift)
 end

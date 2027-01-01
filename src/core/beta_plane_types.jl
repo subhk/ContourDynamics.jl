@@ -13,8 +13,7 @@ _beta_plane_reference_contours(contours::Vector{PVContour{T}}) where {T} =
     [_copy_pv_contour(c) for c in contours if is_spanning(c)]
 
 @inline function _beta_plane_isapprox(a::T, b::T, scale::T) where {T<:AbstractFloat}
-    return isapprox(a, b; rtol=sqrt(eps(T)) * T(100),
-                    atol=eps(T) * T(100) * max(one(T), abs(scale)))
+    return isapprox(a, b; rtol=_qg_input_rtol(T), atol=eps(T) * T(100) * abs(scale))
 end
 
 """
@@ -27,6 +26,11 @@ The live contours represent full PV `q = q_s + q_r`. `reference_contours` is
 the undeformed straight staircase `q_ref = q_r(t=0)`. The velocity comes from
 `q - q_ref` plus the analytic zonal correction for `q_ref - beta*y`, so the
 total inversion source is exactly `q - beta*y`.
+
+The problem constructor isolates live arrays shared with the reference.
+It checks the reference against the domain and uses the exact staircase
+levels, jumps and wrap for the analytic correction. The supplied live
+positions are preserved, including small displacements from those levels.
 """
 struct BetaPlaneQGKernel{T<:AbstractFloat} <: AbstractKernel
     beta::T
@@ -53,21 +57,21 @@ function _validate_beta_plane_reference(kernel::BetaPlaneQGKernel{T},
     isempty(reference) && throw(ArgumentError(
         "BetaPlaneQGKernel requires at least one reference beta-staircase contour."))
 
+    _check_contour_wraps(reference, domain)
     expected_wrap = SVector{2,T}(2 * domain.Lx, zero(T))
     expected_dy = 2 * domain.Ly / T(length(reference))
     expected_pv = kernel.beta * expected_dy
 
     for (ci, c) in pairs(reference)
-        nnodes(c) > 0 || throw(ArgumentError(
-            "BetaPlaneQGKernel reference contour $ci has no nodes."))
-
         _beta_plane_isapprox(c.wrap[1], expected_wrap[1], expected_wrap[1]) &&
             _beta_plane_isapprox(c.wrap[2], expected_wrap[2], domain.Ly) ||
             throw(ArgumentError(
                 "BetaPlaneQGKernel reference contour $ci has wrap $(c.wrap); " *
                 "expected $(expected_wrap) for this periodic domain."))
 
-        _beta_plane_isapprox(c.pv, expected_pv, expected_pv) || throw(ArgumentError(
+        # A PV jump is a signed physical input. Use only relative error so
+        # that a weak gradient cannot silently change sign or become zero.
+        isapprox(c.pv, expected_pv; rtol=_qg_input_rtol(T)) || throw(ArgumentError(
             "BetaPlaneQGKernel reference contour $ci has PV jump $(c.pv); " *
             "expected beta * dy = $expected_pv for beta=$(kernel.beta)."))
 
@@ -78,14 +82,27 @@ function _validate_beta_plane_reference(kernel::BetaPlaneQGKernel{T},
         end
     end
 
-    y_levels = sort([c.nodes[1][2] for c in reference])
-    for (k, y) in pairs(y_levels)
+    # Even one ULP of displacement matters for a short deformation radius.
+    # The subtracted staircase must be exactly the one used by the analytic
+    # correction. Keep the user's live geometry and the input kernel intact.
+    checked = kernel
+    for (k, ci) in enumerate(sortperm(reference; by=c -> c.nodes[1][2]))
+        c = reference[ci]
+        y = c.nodes[1][2]
         expected_y = -domain.Ly + (T(k) - T(0.5)) * expected_dy
         _beta_plane_isapprox(y, expected_y, domain.Ly) || throw(ArgumentError(
             "BetaPlaneQGKernel reference y-level $k is $y; expected $expected_y. " *
             "Build reference contours with beta_staircase(beta, domain, n_beta)."))
+        if c.pv != expected_pv || c.wrap != expected_wrap || any(p -> p[2] != expected_y, c.nodes)
+            checked === kernel && (checked = BetaPlaneQGKernel(kernel.beta, kernel.Ld, reference))
+            fixed = checked.reference_contours[ci]
+            for i in eachindex(fixed.nodes)
+                fixed.nodes[i] = SVector(fixed.nodes[i][1], expected_y)
+            end
+            checked.reference_contours[ci] = PVContour(fixed.nodes, expected_pv, expected_wrap, fixed.corners)
+        end
     end
-    return nothing
+    return checked
 end
 
 function _validate_beta_plane_reference(::BetaPlaneQGKernel, ::AbstractDomain)
@@ -103,7 +120,7 @@ function _attach_beta_plane_reference(kernel::BetaPlaneQGKernel{T},
 end
 
 """
-    _beta_sawtooth_u(beta, κ, dy, ξ)
+    _beta_sawtooth_u(beta, Ld, Ly, n_beta, y)
 
 Zonal velocity of the sawtooth jet that solves `(∂yy − κ²)ψ = −βξ` periodically
 across one staircase step of height `dy`, with `u = −∂yψ` and `ξ ∈ [−dy/2, dy/2]`
@@ -130,10 +147,18 @@ in a denominator, so the large-finite-`Ld` limit remains accurate.
 @inline _beta_series_cutoff(::Type{Float32}) = 0.34f0
 @inline _beta_series_cutoff(::Type{T}) where {T} = T(5) / 2 * eps(T)^(one(T) / 8)
 
-@inline function _beta_sawtooth_u(beta::T, κ::T, dy::T, ξ::T) where {T}
-    z = κ * dy / 2
+@inline function _beta_sawtooth_u(beta::T, Ld::T, Ly::T, n_beta::Integer, y::T) where {T}
+    dy = 2Ly / T(n_beta)
+    local_y = _periodic_coordinate(y, Ly)
+    # Match the coordinates stored by beta_staircase. Computing ξ modulo
+    # dy first can shift a riser by more than a small deformation radius.
+    k = min(floor((local_y + Ly) / dy), T(n_beta - 1))
+    riser = -Ly + (k + T(0.5)) * dy
+    distance = min(abs(local_y - riser), dy / 2)
+    absξ = dy / 2 - distance
+    z = (dy / 2) / Ld
     if abs(z) < _beta_series_cutoff(T)
-        s = 2 * ξ / dy                       # step coordinate scaled to [-1, 1]
+        s = 2 * absξ / dy
         s2 = s * s
         z2 = z * z
         return beta * dy^2 / 4 * (
@@ -151,13 +176,10 @@ in a denominator, so the large-finite-`Ld` limit remains accurate.
     # The small-z branch above keeps the denominator here away from
     # cancellation, while this form remains finite as z becomes arbitrarily
     # large (including at a staircase riser, where |a| = z).
-    absξ = abs(ξ)
-    a = κ * absξ
-    # Form |a|-z from the unscaled coordinates. This remains exactly zero at
-    # a riser and avoids an Inf-Inf subtraction if the individual products
-    # overflow while their non-positive difference is still representable.
-    a_minus_z = κ * (absξ - dy / 2)
-    ratio = exp(a_minus_z) * (one(T) + exp(-2 * a)) /
+    a = absξ / Ld
+    # Keep the distance itself, even when subtracting it from dy/2 rounds
+    # back to dy/2.
+    ratio = exp(-distance / Ld) * (one(T) + exp(-2 * a)) /
             (one(T) - exp(-2 * z))
-    return -beta / κ^2 + beta * dy * ratio / (2 * κ)
+    return beta * Ld * ((dy / 2) * ratio - Ld)
 end

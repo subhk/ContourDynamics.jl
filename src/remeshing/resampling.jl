@@ -25,13 +25,20 @@ end
 
 function _point_at_weighted_measure(path::Vector{SVector{2,T}},
                                     curvatures::Vector{T},
-                                    measure::Vector{T}, s::T) where {T}
+                                    measure::Vector{T}, s::T, Δ_max::T) where {T}
     seg = searchsortedlast(measure, s, 1, length(measure), Base.Order.Forward)
     seg = clamp(seg, 1, length(path) - 1)
     seg_measure = measure[seg + 1] - measure[seg]
     seg_measure <= eps(T) && return path[seg]
     p = (s - measure[seg]) / seg_measure
-    return _cubic_segment_point(path[seg], path[seg + 1], curvatures[seg], curvatures[seg + 1], p)
+    a = path[seg]
+    b = path[seg + 1]
+    # Edges longer than Δ_max have their cubic bulge tapered to zero so coarse
+    # input polygons are resampled along their edges (see
+    # `_remesh_cubic_bulge_weight`).
+    sx, sy = _remesh_cubic_point_scalar(a[1], a[2], b[1], b[2],
+                                        curvatures[seg], curvatures[seg + 1], p, Δ_max)
+    return SVector{2,T}(sx, sy)
 end
 
 function _resample_fixed_corner_path(path::Vector{SVector{2,T}}, densities::Vector{T},
@@ -44,7 +51,7 @@ function _resample_fixed_corner_path(path::Vector{SVector{2,T}}, densities::Vect
     lengths = _arc_buf === nothing ? _path_segment_lengths(path) :
               _path_segment_lengths!(_arc_buf, path)
     total_length = sum(lengths)
-    total_length <= eps(T) && return copy(path), trues(length(path))
+    iszero(total_length) && return copy(path), trues(length(path))
     measure = _weighted_measure(lengths, densities)
     path_corners = falses(length(path))
     path_corners[begin] = true
@@ -61,7 +68,7 @@ function _resample_fixed_corner_path(path::Vector{SVector{2,T}}, densities::Vect
 
     for k in 1:(n_intervals - 1)
         s_target = q * T(k) / T(n_intervals)
-        push!(new_nodes, _point_at_weighted_measure(path, curvatures, measure, s_target))
+        push!(new_nodes, _point_at_weighted_measure(path, curvatures, measure, s_target, Δ_max))
         push!(new_corners, false)
     end
     push!(new_nodes, path[end])
@@ -92,7 +99,7 @@ function _resample_closed_weighted(c::PVContour{T}, densities::Vector{T}, μ::T,
     lengths = _arc_buf === nothing ? _path_segment_lengths(vnodes) :
               _path_segment_lengths!(_arc_buf, vnodes)
     total_length = sum(lengths)
-    total_length <= eps(T) && return copy(nodes)
+    iszero(total_length) && return copy(nodes)
 
     measure = _weighted_measure(lengths, densities)
     curvatures = _signed_node_curvatures(c)
@@ -113,7 +120,7 @@ function _resample_closed_weighted(c::PVContour{T}, densities::Vector{T}, μ::T,
     sizehint!(new_nodes, n_intervals)
     for k in 0:(n_intervals - 1)
         s_target = q * T(k) / T(n_intervals)
-        push!(new_nodes, _point_at_weighted_measure(vnodes, path_curvatures, measure, s_target))
+        push!(new_nodes, _point_at_weighted_measure(vnodes, path_curvatures, measure, s_target, Δ_max))
     end
     return new_nodes
 end

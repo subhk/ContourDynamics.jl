@@ -23,6 +23,16 @@ struct EulerKernel <: AbstractKernel end
 Kernel for single-layer quasi-geostrophic dynamics with finite, positive
 deformation radius `Ld`. Uses the modified Bessel function Green's function
 `K₀(r/Ld)/(2π)`. Use [`EulerKernel`](@ref) for the infinite-radius limit.
+
+# Resolution
+
+The velocity quadrature subdivides segments that are longer than `Ld` near
+the evaluation point, so the segment integrals stay accurate (relative error
+of order 1e-6) for segment lengths up to about a hundred `Ld`. That concerns
+the quadrature only: contour shapes on the scale of `Ld` are still represented
+no better than the node spacing allows, so the dynamics of a front need node
+spacings of order `Ld` or finer where the contour curves or approaches another
+contour on that scale.
 """
 struct QGKernel{T<:AbstractFloat} <: AbstractKernel
     Ld::T
@@ -54,6 +64,13 @@ diverges logarithmically), so a **regularization length** `δ > 0` is
 required.  The kernel `1/r` is replaced by `1/√(r² + δ²)`.  A typical choice
 is `δ ≈ μ`, the minimum segment length used for surgery.
 
+The segment quadrature subtracts the near-singular part of the kernel
+analytically, so `δ` may be much smaller than the node spacing without loss
+of accuracy in the velocity of the regularized model, also for points close
+to a contour between its nodes. What `δ` sets is the model itself: the
+velocity at a contour grows like `log(1/δ)`, and with it the stiffness of the
+time stepping.
+
 # Sign convention
 
 Positive PV (surface buoyancy) induces counter-clockwise circulation, matching
@@ -73,6 +90,10 @@ struct SQGKernel{T<:AbstractFloat} <: AbstractKernel
         new{T}(δ)
     end
 end
+
+@inline _kernel_precision(k::EulerKernel, ::Type) = k
+@inline _kernel_precision(k::SQGKernel, ::Type{W}) where {W} = SQGKernel(W(k.δ))
+@inline _kernel_precision(k::QGKernel, ::Type{W}) where {W} = QGKernel(W(k.Ld))
 
 # ASCII spelling retained for backwards compatibility.
 function Base.getproperty(k::SQGKernel, name::Symbol)
@@ -143,29 +164,25 @@ their inner loops.
     return f(QGKernel(_modal_deformation_radius(λ)), args...)
 end
 
-@inline function _qg_coupling_symmetry_tolerance(coupling::AbstractMatrix{T}) where {T}
-    scale = maximum(abs, coupling)
-    return scale * sqrt(eps(T)) * T(100)
-end
-
-@inline function _qg_is_symmetric(coupling::AbstractMatrix{T}) where {T}
-    return norm(coupling - coupling', Inf) <= _qg_coupling_symmetry_tolerance(coupling)
-end
+# Allow rounded input coefficients, with a floor for arithmetic roundoff.
+# 100√eps(Float32) alone would accept a 3.45% mismatch in weighted coupling.
+@inline _qg_input_rtol(::Type{T}) where {T} =
+    T(100) * max(eps(T), min(sqrt(eps(T)), T(sqrt(eps(Float64)))))
 
 function _infer_qg_layer_thicknesses(coupling::SMatrix{N,N,T}) where {N,T<:AbstractFloat}
     cmat = Matrix(coupling)
-    _qg_is_symmetric(cmat) && return ones(SVector{N,T})
+    # Even a small resolved difference in a pair of off-diagonal entries
+    # carries information about relative layer depths.
+    issymmetric(cmat) && return ones(SVector{N,T})
 
     # Diagonal symmetrizability gives H[j]/H[i] = C[i,j]/C[j,i]. Work in
     # logarithms so very unequal depths do not overflow while traversing the
     # coupling graph.
-    scale = maximum(abs, cmat)
-    edge_tol = scale * eps(T) * T(100)
     logH = fill(T(NaN), N)
     logH[1] = zero(T)
     queue = Int[1]
     cursor = 1
-    consistency_tol = sqrt(eps(T)) * T(100)
+    consistency_tol = _qg_input_rtol(T)
 
     while cursor <= length(queue)
         i = queue[cursor]
@@ -174,11 +191,11 @@ function _infer_qg_layer_thicknesses(coupling::SMatrix{N,N,T}) where {N,T<:Abstr
             i == j && continue
             cij = cmat[i, j]
             cji = cmat[j, i]
-            max(abs(cij), abs(cji)) <= edge_tol && continue
-            min(abs(cij), abs(cji)) > edge_tol || throw(ArgumentError(
+            iszero(cij) && iszero(cji) && continue
+            (iszero(cij) || iszero(cji)) && throw(ArgumentError(
                 "Coupling matrix is not symmetrizable by positive layer thicknesses: " *
                 "C[$i,$j] and C[$j,$i] must either both vanish or both be nonzero."))
-            cij * cji > zero(T) || throw(ArgumentError(
+            signbit(cij) == signbit(cji) || throw(ArgumentError(
                 "Coupling matrix is not symmetrizable by positive layer thicknesses: " *
                 "C[$i,$j] and C[$j,$i] must have the same sign."))
 
@@ -201,6 +218,14 @@ function _infer_qg_layer_thicknesses(coupling::SMatrix{N,N,T}) where {N,T<:Abstr
     shifted = exp.(logH .- maximum(logH))
     inferred = shifted .* (T(N) / sum(shifted))
     return SVector{N,T}(inferred)
+end
+
+# A power of two keeps the relative depths exact while rescaling H to
+# the magnitude of √H. Normalize only after the signed jumps have combined.
+@inline _depth_scale(h::T) where {T} = ldexp(one(T), exponent(sqrt(h)))
+@inline function _scaled_depths(H)
+    scale = _depth_scale(maximum(H))
+    return H / scale, scale
 end
 
 # The coupling annihilates a uniform streamfunction, so its thickness-weighted
@@ -233,18 +258,24 @@ function _build_multilayer_qg_kernel(
         "Layer thicknesses H must all be finite and positive"))
 
     cmat = Matrix(coupling)
-    uniform_residual = norm(cmat * ones(T, N), Inf)
-    uniform_tolerance = _qg_coupling_symmetry_tolerance(cmat) * T(N)
-    uniform_residual <= uniform_tolerance || throw(ArgumentError(
-        "Coupling matrix must annihilate a uniform streamfunction (C * 1 = 0); " *
-        "got ‖C * 1‖∞ = $uniform_residual."))
+    # A strongly coupled pair of layers must not hide an order-one error
+    # in a weak layer. Scale the roundoff allowance within each row.
+    for i in 1:N
+        row = @view cmat[i, :]
+        residual = sum(row)
+        abs(residual) <= maximum(abs, row) * _qg_input_rtol(T) * T(N) ||
+            throw(ArgumentError(
+                "Coupling matrix must annihilate a uniform streamfunction (C * 1 = 0); " *
+                "row $i sums to $residual."))
+    end
 
     hmat = Diagonal(Vector(H))
     weighted = hmat * cmat
-    weighted_asymmetry = norm(weighted - weighted', Inf)
-    weighted_asymmetry <= _qg_coupling_symmetry_tolerance(weighted) || throw(ArgumentError(
-        "Coupling matrix is not symmetric under the supplied layer-thickness weights; " *
-        "got ‖H*C-(H*C)ᵀ‖ = $weighted_asymmetry."))
+    for j in 1:N, i in 1:j-1
+        isapprox(weighted[i,j], weighted[j,i]; rtol=_qg_input_rtol(T)) ||
+            throw(ArgumentError("Coupling matrix is not symmetric under the supplied " *
+                                "layer-thickness weights at layers $i and $j."))
+    end
 
     sqrtH = sqrt.(Vector(H))
     invsqrtH = inv.(sqrtH)
@@ -255,11 +286,6 @@ function _build_multilayer_qg_kernel(
     symmetric_coupling = SMatrix{N,N,T}(transformed)
     eig = eigen(Symmetric(transformed))
     eigenvalues = SVector{N,T}(_snap_barotropic_eigenvalue(eig.values, transformed, sqrtH))
-    eigenvectors = SMatrix{N,N,T}(eig.vectors)
-    # P is orthogonal only in the thickness-weighted representation.
-    eigenvectors_inv = SMatrix{N,N,T}(eig.vectors')
-    physical_to_modal = SMatrix{N,N,T}(eig.vectors' * Diagonal(sqrtH))
-    modal_to_physical = SMatrix{N,N,T}(Diagonal(invsqrtH) * eig.vectors)
 
     λtol = _qg_modal_eigenvalue_tolerance(eigenvalues)
     for (m, λ) in enumerate(eigenvalues)
@@ -281,11 +307,47 @@ function _build_multilayer_qg_kernel(
         "Expected one zero barotropic eigenvalue and $(M) nonzero modal eigenvalues."
     ))
 
+    # Rounded rows can also rotate a nearly degenerate null vector. Check
+    # the projection of the uniform mode onto each resolved baroclinic
+    # mode, allowing for eigensolver error relative to its spectral gap.
+    depth_norm = isfinite(sum(H)) ? sqrt(sum(H)) : norm(sqrtH)
+    uniform = sqrtH / depth_norm
+    for (i, λ) in pairs(eigenvalues)
+        abs(λ) <= λtol && continue
+        roundoff = T(4N) * eps(T) * maximum(abs, eigenvalues) / abs(λ)
+        abs(dot(@view(eig.vectors[:, i]), uniform)) <= T(N) * _qg_input_rtol(T) + roundoff ||
+            throw(ArgumentError("The barotropic mode must represent a uniform streamfunction. " *
+                                "Check the coupling coefficients and their precision."))
+    end
+
+    # The null vector is known analytically. Even a one-ulp rotation
+    # leaks an Euler component into a short-radius baroclinic flow. Use
+    # the exact depth weights directly, with one shared normalization.
+    bt = argmin(abs.(eigenvalues))
+    eig.vectors[:, bt] .= uniform
+    if N == 2
+        # The complementary mode is unique up to its overall sign.
+        eig.vectors[:, 3-bt] .= (uniform[2], -uniform[1])
+    end
+    to_modal = eig.vectors' * Diagonal(sqrtH)
+    to_physical = Diagonal(invsqrtH) * eig.vectors
+    to_modal[bt, :] .= H ./ depth_norm
+    to_physical[:, bt] .= inv(depth_norm)
+    if N == 2
+        # Apply the very same coefficient to both terms of the PV difference.
+        to_modal[3-bt, 2] = -to_modal[3-bt, 1]
+    end
+    eigenvectors = SMatrix{N,N,T}(eig.vectors)
+    eigenvectors_inv = SMatrix{N,N,T}(eig.vectors')
+    physical_to_modal = SMatrix{N,N,T}(to_modal)
+    modal_to_physical = SMatrix{N,N,T}(to_physical)
+
     sorted_modal = sort(modal_radii)
     sorted_Ld = sort(Vector(Ld))
     for m in 1:M
-        isapprox(sorted_modal[m], sorted_Ld[m];
-                 rtol=sqrt(eps(T)) * T(100), atol=eps(T) * T(100)) || throw(ArgumentError(
+        # Radii carry units. An absolute floor can admit a different mode
+        # when both lengths happen to be small in the chosen units.
+        isapprox(sorted_modal[m], sorted_Ld[m]; rtol=_qg_input_rtol(T)) || throw(ArgumentError(
             "Provided deformation radii $(Vector(Ld)) are inconsistent with the coupling matrix. " *
             "The coupling-implied modal radii are $(modal_radii)."
         ))

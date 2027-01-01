@@ -103,24 +103,66 @@ This straight-segment fallback is exact and introduces no quadrature error.
 
 ### QG Kernel
 
-For the QG scalar kernel ``G(r) = \frac{1}{2\pi}K_0(r/L_d)`` used in the contour
-integral, we use **singular subtraction**:
+For a QG panel of chord length ``e`` at most one deformation radius
+``L_d``, the solver separates the logarithm in the modified Bessel
+function of the second kind.
 
 ```math
-K_0(r/L_d) = -\log(r) + \underbrace{\left[K_0(r/L_d) + \log(r)\right]}_{\text{smooth at } r=0}
+K_0(r/L_d) = -\log(r) + \left[K_0(r/L_d) + \log(r)\right]
 ```
 
-The logarithmic singularity is handled by the exact Euler antiderivative. The smooth remainder ``K_0(r/L_d) + \log(r) \to \log(2L_d) - \gamma_E`` as ``r \to 0`` is integrated with **5-point Gauss-Legendre quadrature**. ``K_0`` is evaluated to within a few units in the last place: by its power series for ``r \le 2L_d``, summed directly for the smooth remainder so the logarithms cancel exactly, and by a Chebyshev expansion of ``e^x\sqrt{x}\,K_0(x)`` beyond.
+Here ``r`` is the distance from the target to the integration point.
+The Euler integral handles the logarithm. The bracket tends to
+``\log(2L_d) - \gamma_E`` at coincidence, where ``\gamma_E`` is the
+Euler–Mascheroni constant. A power series evaluates it without subtracting
+large logarithms. The solver uses five-point Gauss–Legendre rules and splits
+the integral at the target's projection onto the chord for nearby targets.
 
-Here:
+On a longer panel the two terms can nearly cancel. For a nearby target the
+solver integrates ``K_0`` directly in units of ``L_d``. Let ``p_c`` be
+the target's chord projection clamped to the panel. On either side, the
+substitution ``|p-p_c|e/L_d = b\,t^6`` maps the logarithmic singularity
+to an integrable ``O(t^5\log t)`` endpoint. The distance is measured to
+the cubic arc, including its normal displacement. The upper limit ``b``
+is the available chord length on that side in units of ``L_d``, capped
+at ``-\log(\mathrm{eps}(T))`` because the kernel decays exponentially
+and ``r\ge |p-p_c|e``. Distant panels use a single five-point rule on
+the Bessel function.
 
-- ``K_0`` is the modified Bessel function of the second kind
-- ``r`` is the distance from the target point to the integration point
-- ``L_d`` is the deformation radius
-- ``\gamma_E`` is the Euler-Mascheroni constant (the subscript distinguishes it from unrelated vortex-scale parameters)
+### Curved Segments Close to the Target
 
-The QG kernel is therefore split into an Euler-like singular part and a smooth
-remainder suitable for standard quadrature.
+On a cubic segment ``\mathbf X(p)`` the Euler integral
+``\int_0^1\log|\mathbf x-\mathbf X(p)|^2\,\mathbf X'(p)\,dp`` has no elementary
+antiderivative. Far from the segment it is evaluated as the analytic
+straight-chord integral plus a 5-point Gauss-Legendre rule for the difference
+between curve and chord. That difference is smooth only while the target is
+farther away than the chord sag ``\approx\kappa e^2/8``; for a target within
+``3e/4`` of the chord (``e`` the chord length), including the segment's own
+end nodes, the logarithm is instead integrated analytically. Writing the
+plane as complex numbers, ``\mathbf X(p)=a+D\,v(p)`` with ``D=b-a`` and
+``v(p)=p+i\eta(p)``, and ``u(p)=(x-X(p))/D``,
+
+```math
+\int_0^1 \log|x-X|^2\,X'\,dp
+= D\Big[2\log|D| + \phi(u_a)-\phi(u_b)
+  + \overline{\big[-g\phi-h\psi\big]_0^1+\int_0^1\psi(u)\,h'\,dp}\,\Big],
+```
+
+with ``\phi(u)=u\log u-u``, ``\psi(u)=\tfrac12u^2\log u-\tfrac34u^2``,
+``g=\overline{v'}/v'`` the turning of the tangent and ``h=g'/v'``. The first
+terms are exact; the remaining integrand ``\psi\,h'`` is bounded and
+continuously differentiable however close the target is, of size
+``O((\kappa e)^2)``. The solver applies five-point rules on each side of
+the chord projection, subdividing the interval as the tangent turns more
+sharply. The branch cut of ``\log u`` is placed on the side
+of the target facing away from the curve. The two evaluations agree at the
+switching distance to the accuracy of the far rule (a relative jump of about
+``10^{-7}`` of one segment's contribution at ``\kappa e=0.05``).
+
+The regularized SQG kernel is treated in the same spirit: close to a curved
+segment the analytically integrated model panel is the tangent line at the
+point of the cubic nearest the target (rather than the chord), and the
+quadrature of the remainder is split at that point.
 
 ### SQG Kernel
 

@@ -2,12 +2,6 @@
 
 # ── Periodic Helpers ────────────────────────────────────
 
-"""Wrap a scalar coordinate to the canonical interval [-L, L) using floor."""
-@inline function _wrap_coord(x::T, L::T) where {T}
-    L2 = 2 * L
-    return x - floor((x + L) / L2) * L2
-end
-
 """
 Minimum-image displacement vector for a periodic domain using round.
 
@@ -54,14 +48,12 @@ function build_spatial_index(contours::Vector{PVContour{T}}, bin_size,
             b = next_node(c, ni)
             seg = b - a
             seg_len = sqrt(seg[1]^2 + seg[2]^2)
-            # Bin at evenly spaced points along the segment, spaced at most bin_size
-            # apart. This ensures every point on the segment is within bin_size/2 of
-            # a binned point, so the 3×3 neighbourhood query in find_close_segments
-            # can discover close pairs even when Δ_max >> δ.
+            # Endpoint queries allow an extra half bin for the distance
+            # from an interior contact to its nearest indexed sample.
             n_samples = max(2, ceil(Int, seg_len / bin_size) + 1)
             for k in 0:(n_samples - 1)
                 t = T(k) / T(n_samples - 1)
-                pt = a + t * seg
+                pt = k == n_samples - 1 ? b : a + t * seg
                 _insert_bin!(bins, pt, ci, ni, bin_size, domain)
             end
         end
@@ -97,18 +89,15 @@ function _insert_bin!(bins::Dict{Tuple{Int,Int}, Vector{Tuple{Int,Int}}},
                       pt::SVector{2,T}, ci::Int, ni::Int, δ::T,
                       domain::PeriodicDomain{T}) where {T}
     Lx, Ly = domain.Lx, domain.Ly
-    x_w = _wrap_coord(pt[1], Lx)
-    y_w = _wrap_coord(pt[2], Ly)
+    x_w = _periodic_coordinate(pt[1], Lx)
+    y_w = _periodic_coordinate(pt[2], Ly)
 
     bx = floor(Int, x_w / δ)
     by = floor(Int, y_w / δ)
     _push_bin!(bins, (bx, by), ci, ni)
 
-    # Ghost entries near periodic boundaries so that the 3×3 neighbour query
-    # in find_close_segments discovers segments close across the seam.
-    # Use 2*δ threshold: the query extends ±1 bin, so a segment up to
-    # 2*δ from the seam can have its periodic image within δ of a
-    # query on the opposite side.
+    # The surgery driver uses a bin at least as wide as the cutoff.
+    # Two bins cover that cutoff plus the half-bin sampling allowance.
     near_xhi = x_w > Lx  - 2δ
     near_xlo = x_w < -Lx + 2δ
     near_yhi = y_w > Ly  - 2δ

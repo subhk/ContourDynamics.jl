@@ -4,21 +4,25 @@
 # single shared `density_sources` snapshot, then demote obtuse corners. Taking
 # `contours` and the scratch buffers as explicit arguments — rather than
 # capturing them in a closure that reassigns `density_sources` — keeps this
-# allocation-free and type-stable (no `Core.Box`).
+# type-stable (no `Core.Box`). It is not allocation-free: the snapshot, the
+# per-source density data, the per-contour density/measure vectors, and the
+# returned node vectors are all allocated on every call; the scratch buffers
+# only remove the resampling temporaries.
 function _remesh_all!(contours::Vector{PVContour{T}}, params::SurgeryParams,
                       remesh_buf::Vector{SVector{2,T}}, arc_buf::Vector{T},
-                      vnodes_buf::Vector{SVector{2,T}}) where {T}
+                      vnodes_buf::Vector{SVector{2,T}},
+                      domain::AbstractDomain=UnboundedDomain()) where {T}
     density_sources = copy(contours)
     density_source_data = _prepare_density_sources(density_sources)
 
     for i in eachindex(contours)
-        contours[i] = remesh(contours[i], params;
+        contours[i] = remesh(contours[i], params; domain,
                              _buf=remesh_buf, _arc_buf=arc_buf,
                              _vnodes_buf=vnodes_buf, _density_sources=density_sources,
                              _density_source_data=density_source_data)
     end
 
-    _demote_obtuse_corners!(contours)
+    _demote_obtuse_corners!(contours, params.δ, domain)
     return contours
 end
 
@@ -104,12 +108,12 @@ function _surgery_pass!(contours::Vector{PVContour{T}}, domain::AbstractDomain,
                         layer_label::AbstractString="") where {T}
 
     _check_finite_nodes(contours, layer_label)
-    remove_filaments!(contours, params.area_min, params.μ)
-    _demote_obtuse_corners!(contours)
-    _promote_high_curvature_corners!(contours, params.δ)
+    remove_filaments!(contours, params.area_min, params.μ, params.Δ_max)
+    _demote_obtuse_corners!(contours, params.δ, domain)
+    _promote_high_curvature_corners!(contours, params.δ, params.μ)
 
     # 1. Remesh all contours (Dritschel node redistribution).
-    _remesh_all!(contours, params, remesh_buf, arc_buf, vnodes_buf)
+    _remesh_all!(contours, params, remesh_buf, arc_buf, vnodes_buf, domain)
 
     reconnection_bin_size = max(T(params.δ), T(params.μ))
 
@@ -123,25 +127,25 @@ function _surgery_pass!(contours::Vector{PVContour{T}}, domain::AbstractDomain,
         end,
         length,
         close_pairs -> begin
-            reconnect!(contours, close_pairs, domain)
-            remove_filaments!(contours, params.area_min, params.μ)
-            _remesh_all!(contours, params, remesh_buf, arc_buf, vnodes_buf)
-            remove_filaments!(contours, params.area_min, params.μ)
+            reconnect!(contours, close_pairs, domain; δ=params.δ)
+            remove_filaments!(contours, params.area_min, params.μ, params.Δ_max)
+            _remesh_all!(contours, params, remesh_buf, arc_buf, vnodes_buf, domain)
+            remove_filaments!(contours, params.area_min, params.μ, params.Δ_max)
             true
         end,
         () -> begin
-            _remesh_all!(contours, params, remesh_buf, arc_buf, vnodes_buf)
-            remove_filaments!(contours, params.area_min, params.μ)
+            _remesh_all!(contours, params, remesh_buf, arc_buf, vnodes_buf, domain)
+            remove_filaments!(contours, params.area_min, params.μ, params.Δ_max)
         end,
         layer_label)
 
     # 3. Re-remesh after reconnection to clean up short/long stitch segments.
     if reconnected
-        _remesh_all!(contours, params, remesh_buf, arc_buf, vnodes_buf)
+        _remesh_all!(contours, params, remesh_buf, arc_buf, vnodes_buf, domain)
     end
 
     # 4. Remove filaments.
-    remove_filaments!(contours, params.area_min, params.μ)
+    remove_filaments!(contours, params.area_min, params.μ, params.Δ_max)
 
     # 5. Warn if closed contours are too close to spanning contours.
     _check_spanning_proximity(contours, params.δ, domain)
@@ -160,7 +164,8 @@ This implements the standard topological surgery loop from Dritschel's contour
 surgery algorithm (Dritschel 1988, Table III): identify admissible close contour
 parts enclosing the same interior vorticity, split or merge them, repeat until
 exhausted, and redistribute nodes afterward. Reconnection creates labelled
-corner nodes that remain fixed during remeshing until they become obtuse.
+corner nodes that remain fixed during remeshing until they become obtuse and
+the two nodes of the stitch no longer coincide.
 Remeshing adapts Dritschel's nonlocal density to the public target spacing
 lengths and rescales it to the node budget, using cubic interpolation arcs.
 The velocity paths use the same signed-curvature geometry when evaluating

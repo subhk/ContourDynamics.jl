@@ -128,8 +128,7 @@ function _accumulate_node_velocity(kernel, domain, contours, source_curvatures, 
         pv = c.pv
         κ  = source_curvatures[source_ci]
         for j in 1:nc
-            a = c.nodes[j]
-            b = next_node(c, j)        # wraps to node 1 on closed contours
+            a, b = _velocity_endpoints(c, j, xi, domain)
             v += pv * _segment_velocity_with_geometry(
                      kernel, domain, xi, a, b, κ[j], κ[mod1(j+1, nc)], ewald)
         end
@@ -141,21 +140,24 @@ end
 This is the O(N²) heart: the velocity at one target node `xi` is the sum, over
 **every segment of every contour**, of that segment's induced velocity, weighted
 by the source contour's PV jump `pv`. A segment is the pair `(a, b)` of
-consecutive nodes.
+consecutive nodes. For a winding contour, the closing segment keeps its wrap
+separate until the code chooses a periodic image. This preserves the stored
+endpoint when the image shift cancels the wrap.
 
 ## Hop 8 — `_segment_velocity_with_geometry` (straight vs curved)
 
 ```julia
 ds = b - a
 ds_len = sqrt(ds[1]^2 + ds[2]^2)
-max(abs(κa), abs(κb)) * ds_len <= sqrt(eps(T)) &&
-    return segment_velocity(kernel, domain, x, a, b, ewald)   # nearly straight: analytic
-return curved_segment_velocity(kernel, domain, x, a, b, κa, κb, ewald)  # curved: quadrature
+iszero(ds_len) && return zero(SVector{2,T})
+_straight_panel(κa, κb) &&
+    return segment_velocity(kernel, domain, x, a, b, ewald)
+return curved_segment_velocity(kernel, domain, x, a, b, κa, κb, ewald)
 ```
 
-A dimensionless curvature test. Nearly straight segments take the cheaper,
-more accurate **analytic** path; curved segments use cubic interpolation with
-fixed Gauss–Legendre quadrature.
+The straight path applies when both endpoint curvatures vanish. Even a
+shallow bend can move a point by several deformation radii or regularization
+lengths. The curved path retains the cubic geometry in the quadrature.
 
 ## The math leaf — `segment_velocity`
 

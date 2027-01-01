@@ -3,6 +3,11 @@
 `energy(prob)` is available for single-layer Euler, QG, and SQG problems on
 unbounded and periodic domains, and for multi-layer QG problems.
 
+Like `circulation`, `energy` sums over closed contours only: spanning contours
+are skipped. On a problem with a [`beta_staircase`](@ref) background it
+therefore omits the staircase self-energy and the vortex–staircase interaction
+and is not a conserved quantity.
+
 For each closed contour ``i``, let ``A_i`` be its signed area and ``q_i`` its
 stored PV jump. The scalar diagnostics use
 
@@ -31,14 +36,24 @@ follow the selected Euler, QG, SQG, or multi-layer kernel rather than a single
 universal scalar formula. See [Contour Dynamics](../theory/contour_dynamics.md)
 and the [notation glossary](../theory/notation.md).
 
-Both CPU and GPU energy paths join the stored nodes with **straight segments**
-and apply **3×3 Gauss–Legendre quadrature** to each segment pair; the
-integrand is symmetric, so each unordered pair is evaluated once. Velocity
-evaluation generally uses cubic Dritschel arcs. Energy therefore approximates
-the continuum Hamiltonian on the polygonal geometry; it is not an exact
-invariant of the discrete velocity and RK4 update. When assessing conservation,
-check convergence with node resolution, timestep, and periodic truncation, and
-account for changes introduced by remeshing and reconnection.
+Both CPU and GPU energy paths join the stored nodes with **straight segments**.
+The solver visits each unordered segment pair once. Well-separated pairs
+use three- or five-point Gauss–Legendre rules along each edge. For nearby
+Euler and SQG panels the solver integrates the free-space potential using
+endpoint formulas. Shared endpoints cancel when a straight edge is split,
+even if the opposite edge has a different mesh. For nearly parallel edges
+the calculation integrates the change due to their small angle separately.
+Strongly softened periodic SQG uses exact Fourier integrals along the
+straight segments. Velocity evaluation generally uses cubic Dritschel
+arcs. When assessing conservation of the
+polygonal energy, check convergence with node resolution, timestep and periodic
+truncation. Account for changes introduced by remeshing and reconnection.
+
+For two widely separated Euler patches in free space, the boundary potential
+grows as the separation squared times its logarithm. The constant and linear
+terms about the separation of the first vertices integrate to zero around
+the two closed boundaries. The solver removes these terms before summation
+so that the smaller interaction energy retains its significant digits.
 
 For single-layer QG, with ``\kappa=1/L_d`` and
 ``q=(\nabla^2-\kappa^2)\psi``, the reported positive Hamiltonian is
@@ -46,6 +61,37 @@ For single-layer QG, with ``\kappa=1/L_d`` and
 ```math
 H=-\frac12\int q\psi\,dA.
 ```
+
+When a segment is long compared with ``L_d``, the QG potential changes sharply
+near coincident points. For a segment of length ``d`` paired with itself, the
+average of the free-space potential reduces to
+``2\int_0^1(1-t)\Phi(dt)\,dt``. The solver concentrates quadrature points near
+the closest approach. For parallel segments, the solver
+evaluates the integral at the four endpoint differences. This lets the
+contributions from shared endpoints cancel when one edge is subdivided.
+For two oblique segments, the separation vectors fill a parallelogram.
+The divergence theorem converts the integral over this region to four
+edge integrals. The method integrates the tail analytically and concentrates
+quadrature points near the origin.
+
+Periodic energy calculations reduce segment origins by whole periods before
+adding local offsets, preserving the unwrapped edge vectors. The Ewald
+calculation divides long segments into panels no longer than one eighth of
+the shorter period. This keeps each pair close to a single image for the
+free-space correction. The smooth real-space and Fourier
+terms use matching three- or five-point rules on the same panels. These
+subdivisions are local to the diagnostic and leave the stored mesh unchanged.
+
+Refinement adds work for coarse meshes. For very thin patches, opposing
+edges can contribute much more than the net energy. For `Float32` simulations,
+the energy calculation uses `Float64` working buffers for thin polygons,
+extreme patch sizes or PV jumps, multiple active patches and multi-layer QG.
+It returns a `Float32` result. Matching boundaries combine their signed
+modal jumps before integration, accounting for reversed traversal, different
+starting vertices and straight-edge subdivisions. Periodic copies must
+differ by one common lattice translation. Check convergence under subdivision when
+cancellation is severe, especially if a patch width is close to the coordinate
+spacing.
 
 On a periodic domain of area ``A``, this includes the spatially constant
 Helmholtz mode ``\Gamma^2/(2A\kappa^2)``. Multi-layer QG energy applies the
@@ -74,10 +120,20 @@ H_\delta=-\frac12\int \theta\psi_\delta\,dA
  {\sqrt{|\mathbf{x}-\mathbf{x}'|^2+\delta^2}}\,dA\,dA'.
 ```
 
+For closed unbounded contours the code subtracts the boundary potential's
+value at zero separation before summation. That constant integrates to
+zero. Removing it preserves precision when ``\delta`` is much larger than
+the patch.
+
 On a periodic domain the kernel is periodized and the spatially constant mode
 is excluded. The inversion acts on the mean-free part of ``\theta`` and retains
-the same ``e^{-\delta|\mathbf{k}|}`` softening factor for nonzero modes, subject
-to the configured Ewald truncation.
+the same ``e^{-\delta|\mathbf{k}|}`` softening factor for nonzero modes.
+For ``\delta \ge \min(L_x,L_y)/4``, where ``L_x,L_y`` are the domain half-widths,
+`energy` sums these modes directly with an automatic cutoff. In this regime
+`n_images` and `n_fourier` still control the Ewald velocity calculation but
+do not affect the energy. For smaller ``\delta``, check energy convergence
+by increasing `n_images` as well as `n_fourier`. See
+[Periodic Energy Potentials](../theory/ewald_summation.md#Periodic-Energy-Potentials).
 
 ```@docs
 vortex_area

@@ -1,6 +1,8 @@
 # Periodic-domain multi-layer QG energy diagnostics.
 
 function energy(prob::MultiLayerContourProblem{N, K, PeriodicDomain{T}, T}) where {N, K, T}
+    (T === Float32 || _may_share_energy_mesh(_host_contours(prob), prob.domain)) &&
+        return _packed_multilayer_energy(prob)
     kernel = prob.kernel
     domain = prob.domain
     E = zero(T)

@@ -39,11 +39,8 @@ end
                                                domain::PeriodicDomain{T},
                                                x::SVector{2,T}) where {T}
     n_beta = length(kernel.reference_contours)
-    dy = 2 * domain.Ly / T(n_beta)
-    κ = inv(kernel.Ld)
-    ξ = mod(x[2] + domain.Ly + dy / 2, dy) - dy / 2
-
-    return SVector{2,T}(_beta_sawtooth_u(kernel.beta, κ, dy, ξ), zero(T))
+    u = _beta_sawtooth_u(kernel.beta, kernel.Ld, domain.Ly, n_beta, x[2])
+    return SVector{2,T}(u, zero(T))
 end
 
 @inline function _beta_plane_velocity_at(kernel::BetaPlaneQGKernel{T},
@@ -76,7 +73,7 @@ function _direct_velocity!(vel::Vector{SVector{2,T}},
     reference_curvatures = _prepare_curvature_buffers!(scratch.reference_curvatures,
                                                        kernel.reference_contours)
     # One far field for live minus reference sources, matching the pair sums.
-    far = _prepare_far_field!(scratch, _qg_kernel(kernel), ewald)
+    far = _prepare_far_field!(scratch, _qg_kernel(kernel), domain, ewald)
     if far !== nothing
         _accumulate_structure_factor!(far, contours, contour_curvatures, one(T))
         _accumulate_structure_factor!(far, kernel.reference_contours,

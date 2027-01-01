@@ -49,7 +49,7 @@ while close pairs remain:
     select independent pairs, closest first
     split same-contour pairs and merge compatible different-contour pairs
     remesh with labelled corners fixed
-    demote corners that have become obtuse
+    demote corners that have become obtuse (not the corners of a stitch)
     remove unresolved filament debris
     rebuild the spatial index and close-pair list
 ```
@@ -75,7 +75,7 @@ The main implementation points are:
 | Find close node-to-segment contacts within ``\delta`` | `build_spatial_index`, `find_close_segments`, `_surgery_contact_distance2` |
 | Split one contour or merge compatible contours | `reconnect!`, `_reconnect_split!`, `_reconnect_merge!` |
 | Repeat reconnection until no admissible pairs remain | `surgery!` reconnection loop |
-| Demote corners once they become obtuse | `_demote_obtuse_corners!` after remeshing |
+| Demote corners once they become obtuse (stitch corners keep their label while their two nodes coincide) | `_demote_obtuse_corners!` after remeshing |
 | Remove unresolved debris | `remove_filaments!` |
 
 The multi-layer surgery path applies the same reference algorithm independently
@@ -131,6 +131,8 @@ avoid division by zero.
 The sum runs over source segments ``i`` from all contours in the same surgery
 pass; ``\ell_i`` and ``\kappa_i`` are their length and signed curvature, while
 ``d_{ij}`` is the distance from target node ``j`` to source midpoint ``i``.
+On periodic domains this is the minimum-image distance. Standalone
+`remesh` calls can supply the periodic domain with the `domain` keyword.
 Absolute values make the density depend on curvature and PV-jump magnitudes.
 
 The curvature scale is transformed at each node, then averaged over the two
@@ -234,6 +236,20 @@ coordinate from ``\mathbf a`` to ``\mathbf b``, ``\mathbf X(p)`` is the cubic
 arc position, ``\eta(p)`` is its dimensionless normal coefficient, and
 ``\kappa_a,\kappa_b`` are endpoint curvatures.
 
+The cubic is a small-angle expansion in ``e\kappa`` and presumes the input
+already meets the spacing target ``e \le \Delta_{\max}``. During node
+redistribution only, the bulge of a longer input edge is scaled by
+
+```math
+w(e) = \min\bigl(1, \max(0,\, 2 - e/\Delta_{\max})\bigr),
+```
+
+i.e. ``\eta`` is replaced by ``w\,\eta``. Edges up to ``\Delta_{\max}`` are
+unaffected, and an edge longer than ``2\Delta_{\max}`` — typically a side of a
+coarse user-supplied polygon, whose three-point endpoint curvature describes
+the adjacent vertex rather than the edge — is resampled as the straight line
+the input describes. Velocity evaluation uses the unweighted cubic.
+
 For reconnection, two segment parts are considered close when the node-to-segment
 contact distance satisfies
 
@@ -243,21 +259,31 @@ d_{\mathrm{contact}}^2 < \delta^2 .
 
 Here ``d_{\mathrm{contact}}`` is the minimum accepted node-to-opposing-segment
 distance for the candidate pair and ``\delta`` is the surgery proximity
-threshold.
+threshold. The chosen stitch must itself satisfy the strict distance
+threshold. Among eligible endpoints, ties within the roundoff of the local
+edge lengths resolve in a fixed order. Moving a pair far from the origin
+does not increase this tolerance.
 
-Same-contour contacts are split into two daughter contours. Different-contour
-contacts are merged only when the PV jumps agree and the two contour parts bound
-the same PV level on their far sides, away from the gap between them. The level
-is the physical PV just off each segment, summing enclosing contours with their
-orientation, so a clockwise contour bounds a region of ``-q``. This is stricter
-than comparing PV jumps alone and avoids incorrect reconnection between
-different levels of a nested vortex or between regions of opposite sign.
-Neither operation reverses a contour: a split that traps outside fluid yields a
-clockwise daughter, the boundary of the new hole.
+Same-contour contacts are split into two daughter contours. Different contours
+can merge when their PV jumps agree and their far sides, away from the gap,
+bound the same PV level. Those sides must both lie to the left of the direction
+of traversal or both to the right. This prevents two counter-rotating patches
+from merging when both probes happen to sample the exterior.
 
-In a periodic domain, a closed contour that comes within ``\delta`` of its own
-periodic image is left unchanged. Reconnecting it would turn it into spanning
-contours, which are exempt from surgery.
+Each enclosing contour contributes its oriented jump to the level at a probe,
+so a clockwise contour contributes ``-q``. The comparison cancels contours that
+enclose both probes before summing the difference. This preserves weak jumps
+within a strong background. Both splits and merges preserve traversal direction.
+A split that traps outside fluid yields a clockwise daughter, the boundary of
+the new hole.
+
+In a periodic domain, the segment extents bound the possible translations
+of the second segment. The solver chooses the image with the smallest
+endpoint-to-segment distance and uses it for the PV check, ranking and
+stitching. This also covers long diagonal segments that span several
+periods. A closed contour that comes
+within ``\delta`` of its own periodic image is left unchanged. Reconnecting it
+would turn it into spanning contours, which are exempt from reconnection.
 
 Finally, unresolved debris is removed when it is too small to represent at the
 chosen resolution. The main area test is
@@ -269,9 +295,9 @@ chosen resolution. The main area test is
 Here ``A`` is signed enclosed contour area, ``|A|`` is its magnitude, and
 ``A_{\min}`` is the minimum retained area (`area_min`).
 
-Additional cleanup removes corner-labelled fragments whose effective width is
-below the remeshing scale. Spanning contours used for periodic PV staircases
-are excluded from this cleanup.
+Additional cleanup removes corner-labelled fragments that are below the
+remeshing resolution (see the Filament Removal section below). Spanning contours used for
+periodic PV staircases are excluded from this cleanup.
 
 ## Node Redistribution (Remeshing)
 
@@ -300,6 +326,23 @@ node-density parameterization.
    mapping each target to a cubic Dritschel interpolation arc
 7. Keep labelled surgery corners fixed and remesh only the spans between them
 
+On a spanning front, the last span continues across the seam to the first
+marked corner plus the wrap vector. When the front has just two nodes,
+`remesh(c, params; domain=box)` subdivides its straight segments to meet
+`Δ_max` and retains both original vertices. Surgery supplies the periodic
+domain automatically and can demote labels at straight or obtuse angles.
+
+After redistribution the solver adjusts free nodes to recover the original
+signed polygon area and checks the rounded output coordinates. For `Float32`
+inputs, the solver evaluates cross products and area sums in `Float64` for
+the original polygon, the remeshed candidates and the filament filter. Rounding
+can leave a small residual, especially far from the coordinate origin. The
+solver then tries up to two bounded changes to individual free coordinates
+and checks the full polygon after each change. Fixed corners stay in place.
+If the area still falls outside tolerance, the solver keeps that contour's
+input nodes and corner labels. Other contours can still be remeshed in the
+same pass. Spanning contours have no enclosed polygon area and skip this check.
+
 Here:
 
 - ``\mu`` is the minimum desired segment length
@@ -321,8 +364,13 @@ contour integral
 ``-\frac{1}{4\pi}\int_0^1 \log|\mathbf x-\mathbf X(p)|^2
 \mathbf X'(p)\,dp`` and falls back to the
 analytic straight-segment antiderivative when both endpoint curvatures are
-zero. QG uses the same curved Euler singular part plus quadrature of the smooth
-``K_0(r/L_d) + \log r`` correction. SQG integrates the regularized
+zero. For a target within three quarters of a chord length of the segment the
+logarithm is integrated analytically along the cubic instead (see the contour
+dynamics theory page), so nodes of another contour in near-contact are handled
+accurately. Short QG panels use the same curved Euler singular part plus
+quadrature of the ``K_0(r/L_d) + \log r`` correction. For nearby panels
+longer than ``L_d`` the solver integrates ``K_0`` directly on the cubic
+with quadrature points concentrated near the target. SQG integrates the regularized
 ``1/\sqrt{r^2 + \epsilon^2}`` kernel along the curved tangent.
 
 Here ``\mathbf x`` is the target position, ``\mathbf X'(p)=d\mathbf X/dp`` is
@@ -347,6 +395,13 @@ When two contour segments approach within distance ``\delta``:
 Here ``\delta`` is the proximity threshold used to decide that two segments are
 close enough to be considered for reconnection.
 
+To distinguish an existing stitch from a new contact, the solver limits the
+coincidence tolerance to a fixed fraction of ``\delta``. It compares fluid
+levels in a coordinate frame based at each segment's first node, using a
+probe distance set by the local geometry and ``\delta``. These choices keep
+the contact test consistent under changes of origin and units, within the
+precision of the stored coordinates.
+
 Reconnection uses a **spatial index** (a hash-map binned by a
 ``\max(\delta, \mu)``-sized grid — ``\mu``-sized for every built-in preset,
 since presets keep ``\delta \le \mu/4``) to filter candidate segment pairs
@@ -354,13 +409,55 @@ before exact checks; the contact test itself uses ``\delta``. The acceptance
 test follows Dritschel's surgery condition: a node on one contour segment must
 lie within ``\delta`` of the straight segment on the other contour part. In
 practice the spatial index gives near-linear candidate lookup for well-resolved
-contours, while still handling long segments by sampling each segment into
-multiple bins.
+contours. Samples on long segments are at most one bin width apart. Each
+endpoint query extends the cutoff by half a bin width to cover the distance
+to the closest indexed sample. The final distance check uses the original
+segments and the requested cutoff.
+
+The contact test is node-to-segment, not segment-to-segment: two segments that
+cross while all four endpoints are farther than ``\delta`` from the opposite
+segment are not reported.
 
 When an under-resolved acute bend has curvature larger than approximately
-``1/\delta``, it is promoted to a labelled corner before redistribution. Corners
-are demoted again once their local angle becomes obtuse, matching the corner
-lifecycle described by Dritschel.
+``1/\delta``, it is promoted to a labelled corner before redistribution. Closed
+contours below the remeshing resolution (perimeter under ``4\mu``) are exempt:
+every vertex of such a contour is sharp at this resolution. Corners are demoted
+again once their local angle becomes obtuse, matching the corner lifecycle
+described by Dritschel, with the exception of stitch corners described next.
+
+### Stitch protection
+
+A reconnection is made at a single stitch point, which is then held by two
+coincident labelled corner nodes: one on each daughter after a split, both on
+the merged contour after a merge. The contour parts around the stitch are
+within ``\delta`` of each other by construction, so reconnecting them again
+would simply undo the operation. Two rules prevent that:
+
+- a close pair is skipped when a labelled corner endpoint of one segment
+  coincides with a node within two nodes of the other segment (the pair is two
+  sides of one stitch);
+- a corner is not demoted, whatever its angle, while another node coincides
+  with it, so the label lasts until the two stitch nodes separate or one of
+  them is removed.
+
+"Coincides" means within ``\max(\delta/1024,\ 16\varepsilon(|x|+|y|))``, taken
+modulo the period in a periodic domain. Corners without a coincident partner —
+a promoted high-curvature corner, or a stitch corner approached by a distant
+part of a contour — take part in contact detection like any other node, so a
+cusp tip that comes within ``\delta`` of another contour part is reconnected
+there. A merged contour passes through its stitch point twice (a neck of zero
+width) for as long as both stitch nodes remain.
+
+The closest contact is taken first. If squared distances agree to within
+``256\varepsilon`` relative to the smallest in a group, both backends use
+the contour and segment indices to break the tie. This keeps rounding in
+the remesh from choosing opposite sides of a symmetric neck.
+
+For example, a hippopede has two nearly tangent lobes and a narrow waist.
+When the walls of each notch are closer to each other than the waist is
+wide, surgery joins the walls and removes the sliver of outside fluid
+between them. Cutting the waist would leave two lobes of the same PV
+within ``\delta`` of each other, which the merge rule joins again.
 
 This step lets the method represent topological events such as:
 
@@ -370,14 +467,35 @@ This step lets the method represent topological events such as:
 
 ## Filament Removal
 
-After reconnection, labelled corner contours with four or fewer nodes are
-removed as unresolved surgery debris, matching Dritschel's cleanup rule for
-contours with too few nodes. Contours with ``|A| < A_{\min}`` (where ``A`` is
-the signed area) are also removed, as are extremely thin corner filaments whose
-effective width is below the remeshing scale. Other small closed contours are
-kept: one whose perimeter is below ``4\mu`` cannot be resolved at spacing
-``\mu``, so a one-time warning suggests reducing ``\mu``. Spanning contours
-(which encode the periodic domain topology) are always preserved.
+Closed contours with ``|A| < A_{\min}`` (where ``A`` is the signed area) are
+removed. In addition, a contour carrying a labelled corner — every split
+daughter and merged contour does, as does a contour with a promoted
+high-curvature node — is removed as unresolved surgery debris when it is below
+the remeshing resolution, with ``P`` its perimeter:
+
+- it has four or fewer nodes, matching Dritschel's cleanup rule for contours
+  with too few nodes;
+- ``|A| \le \mu^2``: it is smaller than one cell of the finest mesh;
+- ``P < 4\mu``: fewer than four nodes fit on it even at the finest spacing;
+- ``2|A|/P < \mu`` and ``P < 4\Delta_{\max}``: it is a sliver less than one
+  cell wide that remeshing may reduce to four or fewer nodes. Such a contour
+  has ``|A| < 2\mu\Delta_{\max}``.
+
+Each rule is bounded by the resolution parameters, so the area discarded per
+contour never exceeds ``\max(\mu^2, 2\mu\Delta_{\max})`` apart from the
+four-node rule. Thinness alone does not remove a contour: a long filament or
+shed arm with mean width ``2|A|/P`` below ``\mu`` is kept, since it can carry a
+large share of the circulation. Filaments thinner than ``\delta`` are instead
+pinched off by reconnection and their pieces removed by the rules above.
+
+Closed contours without a corner label are kept whenever
+``|A| \ge A_{\min}``. One whose perimeter is below ``4\mu`` cannot be resolved
+at spacing ``\mu``, and a one-time warning suggests reducing ``\mu``. It is
+still kept: such contours are exempt from high-curvature corner promotion, so a
+small user vortex (a triangle much smaller than ``\delta``, say) never acquires
+a corner label on its own and the debris rules above do not apply to it.
+Spanning contours (which encode the
+periodic domain topology) are always preserved.
 
 Here:
 
@@ -394,7 +512,7 @@ resolution of the contour description.
 | `δ` (`delta`) | ``\delta`` | Proximity threshold for detecting close segments |
 | `μ` (`mu`) | ``\mu`` | Minimum target segment length for remeshing |
 | `Δ_max` (`Delta_max`) | ``\Delta_{\max}`` | Maximum target segment length for remeshing |
-| `area_min` | ``A_{\min}`` | Minimum contour area; smaller contours are removed |
+| `area_min` | ``A_{\min}`` | Minimum contour area; smaller contours are removed (corner-labelled debris below the remeshing resolution is removed regardless, see Filament Removal above) |
 | `n_surgery` | — | Number of time steps between surgery passes |
 
 The built-in presets use ``\delta \le \mu/4``,

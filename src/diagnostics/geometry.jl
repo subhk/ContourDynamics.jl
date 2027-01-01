@@ -37,7 +37,44 @@ macro _energy_segment_loop(partial, workspace, n, loop)
     end
 end
 
-@inline _valid_energy_contour(c) = nnodes(c) >= 3 && !is_spanning(c)
+@inline _valid_energy_contour(n, wx, wy, pv) =
+    n >= 3 && iszero(wx) && iszero(wy) && !iszero(pv)
+@inline _valid_energy_contour(c) = _valid_energy_contour(nnodes(c), c.wrap[1], c.wrap[2], c.pv)
+
+# Opposite sides of a thin strip make large contributions that cancel to
+# second order in its width. Widen the sum if the squared ratio of area
+# to squared extent falls below √eps, costing half the digits in Float32.
+# Test this in local coordinates, independently of orientation and units.
+@inline function _wide_energy_polygon(nodes, off, n, q)
+    # The jump enters quadratically and the Euler/QG length scale to the
+    # fourth power. Keep both intermediate scales in the normal range.
+    lo, hi = Float64(floatmin(Float32)), Float64(floatmax(Float32))
+    lo <= Float64(q)^2 <= hi || return true
+    origin = SVector{2,Float64}(_polygon_node(nodes, off))
+    prev = zero(origin)
+    area2 = extent2 = 0.0
+    for i in (off + 1):(off + n - 1)
+        p = _polygon_node(nodes, i) - origin
+        area2 += _cross2(prev, p)
+        extent2 = max(extent2, dot(p, p))
+        prev = p
+    end
+    return !(lo <= extent2^2 <= hi) ||
+           abs(area2) <= 2sqrt(sqrt(eps(Float32))) * extent2
+end
+
+# Thin patches and shells bounded by several contours can lose the
+# entire signal when their boundary integrals cancel in Float32.
+@inline _needs_wide_energy(kernel, domain, cs) = false
+@inline _needs_wide_energy(kernel, domain, cs::Vector{PVContour{Float32}}) =
+    count(_valid_energy_contour, cs) > 1 ||
+    any(c -> _valid_energy_contour(c) && _wide_energy_polygon(c.nodes, 1, nnodes(c), c.pv), cs)
+
+# If both jumps scale in the same direction, apply them to the integral
+# one at a time. A pair of opposite scales is safest combined first.
+@inline function _weighted_pair_energy(a, b, integral)
+    return (abs(a) >= 1) == (abs(b) >= 1) ? (integral * a) * b : (a * b) * integral
+end
 
 function _max_valid_energy_nnodes(contours)
     return maximum((nnodes(c) for c in contours if _valid_energy_contour(c)); init=0)
@@ -89,8 +126,37 @@ integrand. Shared by every kernel, domain, and backend — CPU and KA alike.
 # normalization expects -2phi, which is the expression below.  Its r→0 limit
 # is zero, so unlike the Green function itself it needs no singular self rule.
 @inline function _euler_energy_potential_scalar(r2::T) where {T}
-    r2 <= eps(T)^2 && return zero(T)
+    iszero(r2) && return zero(T)
     return r2 * (T(2) - log(r2)) / T(4)
+end
+
+# A constant and a term linear in the separation integrate to zero over
+# two closed boundaries. Remove both about the vector d between their
+# first vertices. Otherwise the O(|d|² log |d|) potential can swamp the
+# O(log |d|) interaction of two small patches.
+struct _EulerEnergyPotential{I}
+    first_nodes::I
+end
+
+@inline function _centered_euler_potential(x, d, d2::T, log_d2) where {T}
+    x2 = dot(x, x)
+    linear = 2dot(d, x)
+    change = linear + x2
+    t = change / d2
+    if abs(t) < T(1/8)
+        # d² [(1+t)log(1+t) - t]. At small t the first-order terms of
+        # this expression cancel, so start the series at second order.
+        residual = if abs(t) < T(1/128)
+            change * t * evalpoly(t, (T(1/2), T(-1/6), T(1/12), T(-1/20),
+                                      T(1/30), T(-1/42), T(1/56)))
+        else
+            d2 * ((1 + t) * log1p(t) - t)
+        end
+        return (x2 * (1 - log_d2) - residual) / 4
+    end
+    r = d + x
+    return _euler_energy_potential_scalar(dot(r, r)) -
+           (d2 * (2 - log_d2) + linear * (1 - log_d2)) / 4
 end
 
 # Contour potential for the QG Hamiltonian. Distributionally,
@@ -101,55 +167,122 @@ end
 # closed-contour double integral, but for large Ld its rounding swamps the
 # O(r²) variation that carries the energy (in Float32 already at Ld ~ 10³).
 @inline function _qg_energy_potential_scalar(r2::T, Ld::T) where {T}
-    r2 <= eps(T)^2 && return zero(T)
+    iszero(r2) && return zero(T)
+    # Factor out y = (r/(2Ld))² before evaluating the K₀ series,
+    # cancelling Ld² analytically. Even if y underflows, log(r/(2Ld))
+    # remains well defined for a positive separation.
+    inv2Ld = inv(Ld) / 2
+    y = (r2 * inv2Ld) * inv2Ld
+    if y <= 1
+        log_half = y < floatmin(T) ? log(r2) / 2 - log(Ld) - log(T(2)) : log(y) / 2
+        return (r2 / 2) * _besselk0_correction_series(y, log_half)
+    end
     rr = sqrt(r2) / Ld
-    # K₀(rr) + log(rr/2) + γ, without cancellation for small rr.
-    smooth = rr <= 2 ? _besselk0_correction(rr) :
-             _besselk0_scalar(rr) + log(rr / 2) + T(Base.MathConstants.eulergamma)
-    return T(2) * Ld * Ld * smooth
+    tail = rr > -log(eps(T)) ? zero(T) : _besselk0_scalar(rr)
+    log_half = isfinite(rr) ? log(rr / 2) : log(r2) / 2 - log(2Ld)
+    smooth = tail + log_half + T(Base.MathConstants.eulergamma)
+    return T(2) * (Ld * (Ld * smooth))
 end
 
-"""
-    _gl3_pair_quad(midi, half_dsi, midj, half_dsj, g_nodes, g_weights, Φ)
+# The constant Helmholtz mode is Γ²Ld²/(2A). Combine the signed circulation
+# with the radius first. Either square alone can overflow or underflow even
+# for a representable energy, including a zero-circulation pair of patches.
+@inline function _qg_zero_mode_energy(Γ, Ld::T, area) where {T}
+    W = promote_type(T, Float64)
+    amplitude = W(Γ) * Ld / sqrt(W(2) * area)
+    return T(amplitude^2)
+end
 
-3×3 Gauss-Legendre tensor quadrature of `Φ` over the segment pair
-`midi ± half_dsi` × `midj ± half_dsj`. `Φ` receives the separation vector
-(not `r²`) because the periodic Ewald Green's functions depend on direction
-through their Fourier phases.
+# Keep the stored endpoint until after subtracting the two origins. Even
+# when the endpoints are exact, adding quadrature offsets to large global
+# coordinates can round several distinct points to the same location.
+@inline function _energy_segment(a, b, origin=a)
+    ds = b - a
+    return (a=a, ds=ds, half_ds=ds / 2, origin=origin)
+end
 
-`Φ` carries its own type parameter so each call site specializes and inlines
-it — the energy path is allocation-tested, so a non-specialized (boxed) `Φ`
-would show up as a regression in `test_allocations.jl`.
-"""
-@inline function _gl3_pair_quad(midi::SVector{2,T}, half_dsi::SVector{2,T},
-                                midj::SVector{2,T}, half_dsj::SVector{2,T},
+@inline _contour_energy_segment(c::PVContour, i::Int) =
+    _energy_segment(c.nodes[i], next_node(c, i), c.nodes[1])
+
+# Keep nearby coordinates in their original frame, including across a seam.
+# For distant images, reduce each endpoint separately before subtracting so
+# even a translation of many millions of periods preserves the local offset.
+@inline function _energy_offset(a, b, period)
+    L = period / 2
+    abs(a - b) <= L && return a - b
+    return _periodic_coordinate(_periodic_coordinate(a, L) - _periodic_coordinate(b, L), L)
+end
+
+@inline _energy_delta(a, b, ::Nothing) = a - b
+@inline _energy_delta(a, b, period) = SVector(_energy_offset(a[1], b[1], period[1]),
+                                             _energy_offset(a[2], b[2], period[2]))
+
+@inline _energy_period(p) = nothing
+
+@inline function _energy_node_weight(::Type{T}, order, i) where {T}
+    if order == 5
+        nodes, weights = _gl5_nodes_weights(T)
+        @inbounds return nodes[i], weights[i]
+    end
+    nodes, weights = _gl3_nodes_weights(T)
+    @inbounds return nodes[i], weights[i]
+end
+
+@inline _energy_sample(start, half_ds, part, count, node) =
+    start + ((2part - 1 + node) / count) * half_ds
+
+# Gauss–Legendre tensor rule on two straight segments. The potential
+# takes a separation vector since periodic Green functions are directional.
+@inline function _gauss_pair_quad(mid_diff::SVector{2,T}, half_dsi, half_dsj,
                                 g_nodes, g_weights, Φ::F) where {T,F}
+    return _gauss_pair_quad(mid_diff, half_dsi, half_dsj,
+                            g_nodes, g_weights, g_nodes, g_weights, Φ)
+end
+
+@inline function _gauss_pair_quad(mid_diff::SVector{2,T}, half_dsi, half_dsj,
+                                ni, wi, nj, wj, Φ::F) where {T,F}
     quad = zero(T)
-    for qi in 1:3
-        pi_pt = midi + g_nodes[qi] * half_dsi
-        for qj in 1:3
-            pj_pt = midj + g_nodes[qj] * half_dsj
-            r_vec = SVector{2,T}(pi_pt[1] - pj_pt[1], pi_pt[2] - pj_pt[2])
-            quad += g_weights[qi] * g_weights[qj] * Φ(r_vec)
+    for qi in eachindex(ni)
+        ti = ni[qi] * half_dsi
+        for qj in eachindex(nj)
+            rv = mid_diff + (ti - nj[qj] * half_dsj)
+            quad += wi[qi] * wj[qj] * Φ(rv)
         end
     end
-    return quad
+    return quad / 4
 end
 
-# Midpoint, half vector, and vector of segment `i` of contour `c`.
-@inline function _contour_energy_segment(c::PVContour, i::Int)
-    a = c.nodes[i]
-    b = next_node(c, i)
-    ds = b - a
-    return (mid=(a + b) / 2, half_ds=ds / 2, ds=ds)
-end
-
-# ∫∫ Φ(r) ds·ds' over one pair of straight segments.
+# ∫∫ Φ(r) ds·ds′ over a pair of segments. Shared by host and device.
 @inline function _segment_pair_energy(si, sj, g_nodes, g_weights, Φ::F) where {F}
-    quad = _gl3_pair_quad(si.mid, si.half_ds, sj.mid, sj.half_ds, g_nodes, g_weights, Φ)
-    # Jacobian: each ∫₋₁¹ → ½ ∫₀¹, two of them → ¼
-    return quad / 4 * (si.ds[1] * sj.ds[1] + si.ds[2] * sj.ds[2])
+    dot_ds = si.ds[1] * sj.ds[1] + si.ds[2] * sj.ds[2]
+    iszero(dot_ds) && return zero(dot_ds)
+    return dot_ds * _segment_pair_average(si, sj, g_nodes, g_weights, Φ)
 end
+
+@inline function _segment_pair_average(si, sj, g_nodes, g_weights, Φ::F) where {F}
+    mid_diff = _energy_delta(si.a, sj.a, _energy_period(Φ)) + (si.half_ds - sj.half_ds)
+    return _energy_pair_average(mid_diff, si.half_ds, sj.half_ds, g_nodes, g_weights, Φ)
+end
+
+@inline function _segment_pair_average(si, sj, nodes, weights, ::_EulerEnergyPotential)
+    d = si.origin - sj.origin
+    d2 = dot(d, d)
+    iszero(d2) && return _segment_pair_average(si, sj, nodes, weights, _EulerPanelPotential())
+    a, b = si.half_ds, sj.half_ds
+    local_diff = (si.a - si.origin) - (sj.a - sj.origin) + (a - b)
+    log_d2 = log(d2)
+    if d2 > 64 * (dot(local_diff, local_diff) + dot(a, a) + dot(b, b))
+        return _gauss_pair_quad(local_diff, a, b, nodes, weights,
+                                x -> _centered_euler_potential(x, d, d2, log_d2))
+    end
+    # The affine terms removed in the far field integrate exactly at the
+    # midpoint. Subtract them here too, including for adjacent panels.
+    correction = (d2*(2-log_d2) + 2dot(d, local_diff)*(1-log_d2)) / 4
+    return _segment_pair_average(si, sj, nodes, weights, _EulerPanelPotential()) - correction
+end
+
+@inline _energy_pair_average(m, a, b, nodes, weights, Φ::F) where {F} =
+    _gauss_pair_quad(m, a, b, nodes, weights, Φ)
 
 """
     _energy_contour_pair(ci, cj, Φ; _partial)
@@ -212,7 +345,9 @@ function vortex_area(c::PVContour{T}) where {T}
     n = length(nodes)
     n < 3 && return zero(T)
     is_spanning(c) && return zero(T)  # area undefined for spanning contours
-    return _raw_polygon_area(nodes)
+    # Rotating a thin Float32 strip can make each cross product the
+    # difference of two nearly equal terms. Use the centroid's precision.
+    return T(_raw_polygon_area(nodes))
 end
 
 """
@@ -236,20 +371,14 @@ Second moments → (aspect_ratio, orientation_angle).
 function ellipse_moments(c::PVContour{T}) where {T}
     nodes = c.nodes
     n = length(nodes)
-    A = vortex_area(c)
+    (n < 3 || is_spanning(c)) && return (one(T), zero(T))
 
-    # Guard against degenerate contours using the local-coordinate shoelace
-    # rounding scale. An absolute eps floor would misclassify well-resolved but
-    # physically small vortices.
-    if n < 3 || abs(A) <= _raw_polygon_area_tolerance(nodes)
-        return (one(T), zero(T))
-    end
-
-    ctr = centroid(c)
-
-    Jxx = zero(T)
-    Jyy = zero(T)
-    Jxy = zero(T)
+    # Preserve the small eigenvalue of a thin, rotated Float32 patch. Keep
+    # the centroid in the working precision until all moments are formed.
+    W = promote_type(T, Float64)
+    A, ctr, tol = _polygon_first_moments(nodes, W)
+    abs(A) <= tol && return (one(T), zero(T))
+    Jxx = Jyy = Jxy = zero(W)
 
     @inbounds for i in 1:n
         nxt = next_node(c, i)
@@ -270,25 +399,15 @@ function ellipse_moments(c::PVContour{T}) where {T}
     Jyy /= A
     Jxy /= A
 
-    trace = Jxx + Jyy
-    det = Jxx * Jyy - Jxy^2
-    disc = sqrt(max(zero(T), trace^2 / 4 - det))
-    lambda1 = trace / 2 + disc
-    lambda2 = trace / 2 - disc
-
-    # Guard against near-degenerate contours: if the trace (sum of eigenvalues)
-    # is negligible relative to the vortex area — both carry units of length² —
-    # the contour is essentially a point; return unit aspect ratio. Comparing
-    # against bare eps(T) would flag every vortex smaller than ~1e-8 in linear
-    # scale as a circle regardless of its true shape.
-    if trace <= eps(T) * abs(A)
-        return (one(T), zero(T))
-    end
-    lambda2_safe = max(lambda2, trace * eps(T) * T(100))
-    aspect_ratio = sqrt(max(one(T), lambda1 / lambda2_safe))
-    angle = T(0.5) * atan(2 * Jxy, Jxx - Jyy)
-
-    return (aspect_ratio, angle)
+    lambda1 = (Jxx + Jyy + hypot(Jxx - Jyy, 2 * Jxy)) / 2
+    lambda1 > zero(W) || return (one(T), zero(T))
+    # det / lambda1 avoids subtracting nearly equal eigenvalue terms.
+    # Divide first so the determinant cannot overflow for a large patch.
+    lambda2 = muladd(Jxx / lambda1, Jyy, -(Jxy / lambda1) * Jxy)
+    lambda2 > zero(W) || return (one(T), zero(T))
+    aspect_ratio = sqrt(max(one(W), lambda1 / lambda2))
+    angle = atan(2 * Jxy, Jxx - Jyy) / 2
+    return (T(aspect_ratio), T(angle))
 end
 
 """
@@ -303,9 +422,15 @@ Total circulation `Γ = ∑ qᵢ Aᵢ` of a `ContourProblem` or
     the returned circulation only reflects closed contours.
 """
 function circulation(prob::ContourProblem{K, D, T}) where {K, D, T}
-    s = zero(T)
-    for c in _host_contours(prob)
-        s += c.pv * vortex_area(c)
+    return T(_contour_circulation(_host_contours(prob)))
+end
+
+function _contour_circulation(cs::Vector{PVContour{T}}) where {T}
+    W = promote_type(T, Float64)
+    s = zero(W)
+    for c in cs
+        is_spanning(c) && continue
+        s += W(c.pv) * _raw_polygon_area(c.nodes)
     end
     return s
 end
@@ -316,6 +441,23 @@ vortex_area(prob::ContourProblem) = vortex_area.(_host_contours(prob))
 """Return one vector of signed contour areas per layer."""
 function vortex_area(prob::MultiLayerContourProblem{N}) where {N}
     ntuple(i -> vortex_area.(_host_contours(prob)[i]), Val(N))
+end
+
+# A representable q² A/2 can have an unrepresentable q². Multiply by the
+# signed area before the second jump and scale large jumps first.
+@inline function _enstrophy_term(q, area)
+    iszero(area) && return zero(area)
+    return abs(q) > one(q) ? (area * (q / 2)) * q : ((area * q) * q) / 2
+end
+
+function _contour_enstrophy(cs::Vector{PVContour{T}}) where {T}
+    W = promote_type(T, Float64)
+    s = zero(W)
+    for c in cs
+        is_spanning(c) && continue
+        s += _enstrophy_term(W(c.pv), _raw_polygon_area(c.nodes))
+    end
+    return s
 end
 
 """
@@ -335,11 +477,7 @@ Spanning contours are excluded (see `circulation`).
     missing cross-terms make the result only approximate.
 """
 function enstrophy(prob::ContourProblem{K, D, T}) where {K, D, T}
-    s = zero(T)
-    for c in _host_contours(prob)
-        s += c.pv^2 * vortex_area(c)
-    end
-    return s / 2
+    return T(_contour_enstrophy(_host_contours(prob)))
 end
 
 """
@@ -351,25 +489,41 @@ Angular momentum `∑ qᵢ ∫ r² dA` of a `ContourProblem`. For a
 momentum through the coupling, and only this depth-weighted sum is conserved.
 """
 function angular_momentum(prob::ContourProblem{K, D, T}) where {K, D, T}
-    s = zero(T)
-    for c in _host_contours(prob)
-        s += c.pv * _second_moment_r2(c)
-    end
-    return s
+    return _angular_momentum((_host_contours(prob),), (one(T),), T)
 end
 
-function _second_moment_r2(c::PVContour{T}) where {T}
+# Store the origin, twice the area, six times the first moments and twelve
+# times the second moment. Keep their common integer factors until the final
+# reduction so translating a neutral group does not subtract large r² terms.
+@inline function _shift_moments(m, x, y)
+    ox, oy, a, mx, my, j = m
+    dx, dy = ox - x, oy - y
+    return SVector(x, y, a, mx + 3dx*a, my + 3dy*a,
+                   j + 4*(dx*mx + dy*my) + 6*(dx*dx + dy*dy)*a)
+end
+
+@inline function _scale_moments(m, q)
+    ox, oy, a, mx, my, j = m
+    return SVector(ox, oy, q*a, q*mx, q*my, q*j)
+end
+
+@inline _world_moment(m::SVector{6,W}) where {W} =
+    _shift_moments(m, zero(W), zero(W))[6] / 12
+
+_second_moment_r2(c::PVContour{T}) where {T} = T(_world_moment(_local_moments(c)))
+
+function _local_moments(c::PVContour{T}) where {T}
     # Green's-theorem polygon formula for ∫(x²+y²)dA. Inner boundaries keep
     # their signed orientation, matching the area convention used elsewhere.
     nodes = c.nodes
     n = length(nodes)
-    n < 3 && return zero(T)
-    is_spanning(c) && return zero(T)  # moment undefined for spanning contours
-    origin = nodes[1]
-    area2 = zero(T)
-    first_moment_x6 = zero(T)
-    first_moment_y6 = zero(T)
-    local_moment12 = zero(T)
+    W = promote_type(T, Float64)
+    (n < 3 || is_spanning(c)) && return zero(SVector{6,W})
+    origin = SVector{2,W}(nodes[1])
+    area2 = zero(W)
+    first_moment_x6 = zero(W)
+    first_moment_y6 = zero(W)
+    local_moment12 = zero(W)
     @inbounds for i in 1:n
         point = nodes[i] - origin
         nxt = next_node(c, i) - origin
@@ -382,10 +536,28 @@ function _second_moment_r2(c::PVContour{T}) where {T}
         local_moment12 += (xi^2 + xi * xj + xj^2) * cross
         local_moment12 += (yi^2 + yi * yj + yj^2) * cross
     end
-    ox, oy = origin
-    return local_moment12 / T(12) +
-           (ox * first_moment_x6 + oy * first_moment_y6) / T(3) +
-           (ox * ox + oy * oy) * area2 / T(2)
+    return SVector(origin[1], origin[2], area2, first_moment_x6, first_moment_y6, local_moment12)
+end
+
+_weighted_moments(c::PVContour) = _scale_moments(_local_moments(c), c.pv)
+_weighted_moments(m::SVector{6}) = m
+
+function _angular_momentum(layers, thickness, ::Type{T}) where {T}
+    W = promote_type(T, Float64)
+    total = zero(SVector{6,W})
+    for i in eachindex(layers), c in layers[i]
+        m = _scale_moments(_weighted_moments(c), W(thickness[i]))
+        iszero(m[3]) && iszero(m[4]) && iszero(m[5]) && iszero(m[6]) && continue
+        # Use the nearer local origin to avoid magnifying roundoff when a
+        # faraway, weak patch is encountered before one near the origin.
+        if iszero(total) || max(abs(m[1]),abs(m[2])) < max(abs(total[1]),abs(total[2]))
+            total, m = m, total
+        end
+        x, y = total[1], total[2]
+        _, _, a, mx, my, j = _shift_moments(m, x, y)
+        total += SVector(zero(W), zero(W), a, mx, my, j)
+    end
+    return T(_world_moment(total))
 end
 
 # Per-node partials of the polygon area and second moment, relative to the
@@ -402,8 +574,10 @@ end
             li = local_index[g]
             n = lengths[ci]
             off = offsets[ci]
-            ox = x[off]
-            oy = y[off]
+            # Widen the products before storing the much smaller partials.
+            W = promote_type(eltype(x), Float64)
+            ox = W(x[off])
+            oy = W(y[off])
             xi = x[g] - ox
             yi = y[g] - oy
             xj = li < n ? x[g + 1] - ox : x[off] + wrapx[ci] - ox
@@ -420,41 +594,45 @@ end
 
 @kernel function _state_area_moment_kernel!(area, moment, cross_scan, fmx_scan,
                                             fmy_scan, lm_scan, x, y, wrapx, wrapy,
-                                            offsets, lengths, ncontours)
+                                            offsets, lengths, pv, ncontours)
     ci = @index(Global)
     if ci <= ncontours
         T = eltype(area)
         n = lengths[ci]
         if n < 3 || !iszero(wrapx[ci]) || !iszero(wrapy[ci])
             area[ci] = zero(T)
-            moment[ci] = zero(T)
+            moment[ci] = zero(eltype(moment))
         else
             off = offsets[ci]
             last = off + n - 1
             @inbounds begin
-                ox = x[off]
-                oy = y[off]
+                ox = eltype(cross_scan)(x[off])
+                oy = eltype(cross_scan)(y[off])
                 area2 = cross_scan[last]
                 first_moment_x6 = fmx_scan[last]
                 first_moment_y6 = fmy_scan[last]
                 local_moment12 = lm_scan[last]
             end
             area[ci] = area2 / T(2)
-            moment[ci] = local_moment12 / T(12) +
-                         (ox * first_moment_x6 + oy * first_moment_y6) / T(3) +
-                         (ox * ox + oy * oy) * area2 / T(2)
+            m = SVector(ox, oy, area2, first_moment_x6, first_moment_y6, local_moment12)
+            if eltype(moment) <: SVector
+                moment[ci] = _scale_moments(m, pv[ci])
+            else
+                moment[ci] = _world_moment(m)
+            end
         end
     end
 end
 
 function _state_area_moment(state::DeviceContourState{T},
-                            dev::AbstractDevice=CPU()) where {T}
+                            dev::AbstractDevice=CPU(), ::Type{W}=T,
+                            ::Type{M}=W) where {T,W,M}
     ncontours = length(state.lengths)
-    area = device_zeros(dev, T, ncontours)
-    moment = device_zeros(dev, T, ncontours)
+    area = device_zeros(dev, W, ncontours)
+    moment = device_zeros(dev, M, ncontours)
     if ncontours > 0
         total_nodes = length(state.x)
-        parts = ntuple(_ -> device_zeros(dev, T, total_nodes), 4)
+        parts = ntuple(_ -> device_zeros(dev, promote_type(T, Float64), total_nodes), 4)
         if total_nodes > 0
             @_ka_launch dev total_nodes _state_area_moment_partials_kernel!(
                 parts..., state.x, state.y, state.wrapx, state.wrapy,
@@ -465,7 +643,7 @@ function _state_area_moment(state::DeviceContourState{T},
                                        (+, +, +, +), dev)
         @_ka_launch dev ncontours _state_area_moment_kernel!(
             area, moment, scans..., state.x, state.y, state.wrapx, state.wrapy,
-            state.offsets, state.lengths, ncontours)
+            state.offsets, state.lengths, state.pv, ncontours)
     end
     return area, moment
 end
@@ -473,38 +651,44 @@ end
 _state_vortex_area(state::DeviceContourState, dev::AbstractDevice=CPU()) =
     first(_state_area_moment(state, dev))
 
-@kernel function _state_weighted_diagnostic_kernel!(partial, area, moment, pv,
+@kernel function _state_weighted_diagnostic_kernel!(partial, area, pv,
                                                     mode, ncontours)
     ci = @index(Global)
     if ci <= ncontours
         q = pv[ci]
         if mode == UInt8(1)
             partial[ci] = q * area[ci]
-        elseif mode == UInt8(2)
-            partial[ci] = q * q * area[ci] / eltype(partial)(2)
         else
-            partial[ci] = q * moment[ci]
+            partial[ci] = _enstrophy_term(eltype(partial)(q), area[ci])
         end
     end
 end
 
 function _state_weighted_diagnostic(state::DeviceContourState{T}, mode::UInt8,
-                                    dev::AbstractDevice=CPU()) where {T}
-    area, moment = _state_area_moment(state, dev)
+                                    dev::AbstractDevice=CPU(), ::Type{W}=T) where {T,W}
+    area, _ = _state_area_moment(state, dev, W)
     ncontours = length(state.lengths)
-    partial = device_zeros(dev, T, ncontours)
+    partial = device_zeros(dev, W, ncontours)
     if ncontours > 0
         @_ka_launch dev ncontours _state_weighted_diagnostic_kernel!(
-            partial, area, moment, state.pv, mode, ncontours)
+            partial, area, state.pv, mode, ncontours)
     end
     return sum(to_cpu(partial))
 end
 
-_state_circulation(state::DeviceContourState, dev::AbstractDevice=CPU()) = _state_weighted_diagnostic(state, UInt8(1), dev)
+_state_circulation(state::DeviceContourState{T}, dev::AbstractDevice=CPU()) where {T} =
+    T(_state_weighted_diagnostic(state, UInt8(1), dev, promote_type(T, Float64)))
 
-_state_enstrophy(state::DeviceContourState, dev::AbstractDevice=CPU()) = _state_weighted_diagnostic(state, UInt8(2), dev)
+_state_enstrophy(state::DeviceContourState{T}, dev::AbstractDevice=CPU()) where {T} =
+    T(_state_weighted_diagnostic(state, UInt8(2), dev, promote_type(T, Float64)))
 
-_state_angular_momentum(state::DeviceContourState, dev::AbstractDevice=CPU()) = _state_weighted_diagnostic(state, UInt8(3), dev)
+function _state_moment_components(state::DeviceContourState{T}, dev) where {T}
+    W = promote_type(T, Float64)
+    return to_cpu(last(_state_area_moment(state, dev, W, SVector{6,W})))
+end
+
+_state_angular_momentum(state::DeviceContourState{T}, dev::AbstractDevice=CPU()) where {T} =
+    _angular_momentum((_state_moment_components(state, dev),), (one(T),), T)
 
 circulation(prob::ContourProblem{K,D,T,GPU,S}) where {
     K<:AbstractKernel, D<:AbstractDomain, T<:AbstractFloat, S} = _state_circulation(_device_state(prob), prob.dev)
@@ -520,11 +704,12 @@ angular_momentum(prob::ContourProblem{K,D,T,GPU,S}) where {
 
 function circulation(prob::MultiLayerContourProblem{N,K,D,T,GPU,S}) where {
     N, K<:MultiLayerQGKernel{N}, D<:AbstractDomain, T<:AbstractFloat,S}
-    s = zero(T)
+    W = promote_type(T, Float64)
+    s = zero(W)
     for i in 1:N
-        s += _state_circulation(_device_state(prob)[i], prob.dev)
+        s += _state_weighted_diagnostic(_device_state(prob)[i], UInt8(1), prob.dev, W)
     end
-    return s
+    return T(s)
 end
 
 function vortex_area(prob::MultiLayerContourProblem{N,K,D,T,GPU,S}) where {
@@ -534,21 +719,18 @@ end
 
 function enstrophy(prob::MultiLayerContourProblem{N,K,D,T,GPU,S}) where {
     N, K<:MultiLayerQGKernel{N}, D<:AbstractDomain, T<:AbstractFloat, S}
-    s = zero(T)
+    W = promote_type(T, Float64)
+    s = zero(W)
     for i in 1:N
-        s += _state_enstrophy(_device_state(prob)[i], prob.dev)
+        s += _state_weighted_diagnostic(_device_state(prob)[i], UInt8(2), prob.dev, W)
     end
-    return s
+    return T(s)
 end
 
 function angular_momentum(prob::MultiLayerContourProblem{N,K,D,T,GPU,S}) where {
     N, K<:MultiLayerQGKernel{N}, D<:AbstractDomain, T<:AbstractFloat, S}
-    H = prob.kernel.layer_thicknesses
-    s = zero(T)
-    for i in 1:N
-        s += T(H[i]) * _state_angular_momentum(_device_state(prob)[i], prob.dev)
-    end
-    return s
+    layers = map(s -> _state_moment_components(s, prob.dev), _device_state(prob))
+    return _angular_momentum(layers, prob.kernel.layer_thicknesses, T)
 end
 
 # Fallback for unsupported kernel/domain combinations
@@ -564,7 +746,22 @@ Available implementations depend on the kernel/domain combination:
 - Euler, QG, and SQG on [`PeriodicDomain`](@ref)
 - multi-layer QG on unbounded and periodic domains
 
+For periodic SQG with `δ ≥ min(Lx, Ly)/4`, energy uses the Fourier transform
+of the closed polygons with an automatic cutoff independent of the Ewald
+cache. At smaller `δ`, increase `n_images` to check convergence of the
+algebraically decaying real-space contribution.
+
 Unsupported combinations throw an `ArgumentError`.
+
+!!! warning
+    Only closed contours with at least three nodes enter the energy. Spanning
+    contours (those that wrap the periodic domain, e.g. from
+    [`beta_staircase`](@ref)) bound no finite area and are silently excluded,
+    as in [`circulation`](@ref). For a problem with spanning contours the
+    returned value is therefore the self-energy of the closed contours alone,
+    without their interaction with the spanning ones, and it is **not** a
+    conserved quantity of the flow: do not use it to monitor conservation on
+    a `beta_staircase` background.
 """
 function energy(prob::ContourProblem)
     throw(ArgumentError(
@@ -592,35 +789,14 @@ function circulation(prob::MultiLayerContourProblem{N, K, D, T}) where {N, K, D,
     # Multi-layer scalar diagnostics are summed over all layers. Layer-resolved
     # values can be obtained by applying the single-contour diagnostics to
     # `_host_contours(prob)[i]` directly.
-    s = zero(T)
-    for i in 1:N
-        for c in _host_contours(prob)[i]
-            s += c.pv * vortex_area(c)
-        end
-    end
-    return s
+    return T(sum(_contour_circulation, _host_contours(prob)))
 end
 
 function enstrophy(prob::MultiLayerContourProblem{N, K, D, T}) where {N, K, D, T}
-    s = zero(T)
-    for i in 1:N
-        for c in _host_contours(prob)[i]
-            s += c.pv^2 * vortex_area(c)
-        end
-    end
-    return s / 2
+    return T(sum(_contour_enstrophy, _host_contours(prob)))
 end
 
 function angular_momentum(prob::MultiLayerContourProblem{N, K, D, T}) where {N, K, D, T}
     # Only the depth-weighted sum is invariant; see the docstring.
-    H = prob.kernel.layer_thicknesses
-    s = zero(T)
-    for i in 1:N
-        layer = zero(T)
-        for c in _host_contours(prob)[i]
-            layer += c.pv * _second_moment_r2(c)
-        end
-        s += T(H[i]) * layer
-    end
-    return s
+    return _angular_momentum(_host_contours(prob), prob.kernel.layer_thicknesses, T)
 end

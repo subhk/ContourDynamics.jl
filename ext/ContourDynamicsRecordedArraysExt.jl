@@ -14,12 +14,14 @@ function _recording_schedule(::Type{T}, dt::Real, nsteps::Int,
     ContourDynamics._require_positive("dt", dt)
     nsteps >= 0 || throw(ArgumentError("nsteps must be non-negative, got $nsteps"))
     ContourDynamics._require_positive("record_every", record_every)
-    dt_T = T(dt)
-    ContourDynamics._require_positive("dt converted to $T", dt_T)
-    tmax = dt_T * T(nsteps)
-    isfinite(tmax) || throw(ArgumentError(
-        "dt * nsteps must be finite after conversion to $T; got $tmax"))
-    return dt_T, tmax
+    # Clock precision is independent of the recorded fields. A Float32
+    # step counter would merge consecutive steps from 2^24 onward.
+    W = promote_type(Float64, T, typeof(float(dt)))
+    interval = W(dt)
+    ContourDynamics._require_positive("dt converted to $W", interval)
+    tmax = interval * W(nsteps)
+    isfinite(tmax) || throw(ArgumentError("dt * nsteps must be finite, got $tmax"))
+    return interval, tmax
 end
 
 """
@@ -52,7 +54,7 @@ function ContourDynamics.recorded_diagnostics(
         prob::Union{ContourProblem, MultiLayerContourProblem};
         dt::Real, nsteps::Int, record_every::Int=1)
     T = ContourDynamics._problem_float_type(prob)
-    dt_T, tmax = _recording_schedule(T, dt, nsteps, record_every)
+    interval, tmax = _recording_schedule(T, dt, nsteps, record_every)
     clock = ContinuousClock(tmax)
 
     energy_rec = StaticRArray(clock, T[])
@@ -60,16 +62,16 @@ function ContourDynamics.recorded_diagnostics(
     circulation_rec = StaticRArray(clock, T[])
     angmom_rec = StaticRArray(clock, T[])
 
-    last_time = Ref(zero(T))
+    last_time = Ref(zero(tmax))
 
     function callback(p, step)
         # The callback receives integer step counts from evolve!. Convert that
         # to monotonically increasing clock time before pushing diagnostic rows.
         # Callbacks at skipped steps do not advance the clock or allocate entries.
         if step % record_every == 0
-            t = dt_T * T(step)
+            t = interval * step
             advance = t - last_time[]
-            if advance > zero(T)
+            if advance > zero(advance)
                 increase!(clock, advance)
                 last_time[] = t
             end

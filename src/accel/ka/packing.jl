@@ -16,19 +16,20 @@
 # backend.
 
 """
-    SegmentData{A}
+    SegmentData{A,W,P}
 
 Structure-of-Arrays layout for contour segments, suitable for GPU coalesced access.
 Each field is a flat vector of length `total_segments`.
 """
-struct SegmentData{A<:AbstractVector}
+struct SegmentData{A<:AbstractVector,W<:AbstractVector,P<:AbstractVector}
     ax::A   # segment start x
     ay::A   # segment start y
-    bx::A   # segment end x
-    by::A   # segment end y
-    pv::A   # PV jump for this segment
+    bx::A   # unshifted segment end x
+    by::A   # unshifted segment end y
+    pv::P   # weighted modal jumps may need wider storage than coordinates
     ka::A   # signed curvature at segment start
     kb::A   # signed curvature at segment end
+    wrap::W # closing shifts, kept separate until image selection
 end
 
 @inline function _state_signed_node_curvature(x, y, wrapx, wrapy, offsets,
@@ -61,7 +62,7 @@ end
     return _local_signed_curvature(ax, ay, bx, by, chord_x, chord_y)
 end
 
-@kernel function _state_segment_data_kernel!(ax, ay, bx, by, seg_pv, ka, kb,
+@kernel function _state_segment_data_kernel!(ax, ay, bx, by, seg_pv, ka, kb, seg_wrap,
                                              x, y, pv, wrapx, wrapy, offsets,
                                              lengths, corners, contour_of_node,
                                              local_index, pv_scale, total_nodes)
@@ -76,6 +77,7 @@ end
         ax[g] = x[g]
         ay[g] = y[g]
         seg_pv[g] = pv_scale * pv[ci]
+        seg_wrap[g] = li == n && n >= 2 ? SVector(wrapx[ci], wrapy[ci]) : zero(SVector{2,T})
 
         if n < 2
             bx[g] = x[g]
@@ -87,8 +89,8 @@ end
                 bx[g] = x[g + 1]
                 by[g] = y[g + 1]
             else
-                bx[g] = x[off] + wrapx[ci]
-                by[g] = y[off] + wrapy[ci]
+                bx[g] = x[off]
+                by[g] = y[off]
             end
             ka[g] = _state_signed_node_curvature(x, y, wrapx, wrapy, offsets,
                                                  lengths, corners, ci, li)
@@ -109,21 +111,21 @@ function _state_segment_data(state::DeviceContourState{T},
     pv = device_zeros(dev, T, N)
     ka = device_zeros(dev, T, N)
     kb = device_zeros(dev, T, N)
-    N == 0 && return SegmentData(ax, ay, bx, by, pv, ka, kb)
+    wrap = device_zeros(dev, SVector{2,T}, N)
+    N == 0 && return SegmentData(ax, ay, bx, by, pv, ka, kb, wrap)
 
     @_ka_launch dev N _state_segment_data_kernel!(
-        ax, ay, bx, by, pv, ka, kb,
+        ax, ay, bx, by, pv, ka, kb, wrap,
         state.x, state.y, state.pv, state.wrapx, state.wrapy,
         state.offsets, state.lengths, state.corners,
         state.contour_of_node, state.local_index, one(T), N)
-    return SegmentData(ax, ay, bx, by, pv, ka, kb)
+    return SegmentData(ax, ay, bx, by, pv, ka, kb, wrap)
 end
 
 @kernel function _copy_velocity_svector_kernel!(vel, vel_x, vel_y, n)
     i = @index(Global)
     if i <= n
-        T = eltype(vel_x)
-        vel[i] = SVector{2,T}(vel_x[i], vel_y[i])
+        vel[i] = eltype(vel)(vel_x[i], vel_y[i])
     end
 end
 
@@ -141,23 +143,24 @@ end
 # multi-layer problem alternates between its modes' caches), the structure
 # factor, and its Gauss–Legendre sources. `empty` is the Fourier table handed
 # to the pair kernels, which then evaluate the real-space part only.
-mutable struct _DeviceFarField{T, DA<:AbstractVector{T}, DMA<:AbstractMatrix{T}}
+mutable struct _DeviceFarField{T, DA<:AbstractVector{T}, DMA<:AbstractMatrix{T}, WA<:AbstractVector}
     caches::Vector{EwaldCache{T}}
     coeffs::Vector{DMA}
     s_re_x::DMA; s_im_x::DMA
     s_re_y::DMA; s_im_y::DMA
     src_x::DA; src_y::DA
-    src_wx::DA; src_wy::DA
+    src_wx::WA; src_wy::WA
     empty::DMA
 end
 
-function _DeviceFarField(dev::AbstractDevice, ::Type{T}) where {T}
+function _DeviceFarField(dev::AbstractDevice, ::Type{T}, ::Type{W}=T) where {T,W}
     da = device_zeros(dev, T, 0)
     dma = device_zeros(dev, T, 0, 0)
     mk() = device_zeros(dev, T, 0, 0)
-    return _DeviceFarField{T, typeof(da), typeof(dma)}(
+    weights = device_zeros(dev, W, 0)
+    return _DeviceFarField{T, typeof(da), typeof(dma), typeof(weights)}(
         EwaldCache{T}[], typeof(dma)[], dma, mk(), mk(), mk(),
-        da, device_zeros(dev, T, 0), device_zeros(dev, T, 0), device_zeros(dev, T, 0),
+        da, device_zeros(dev, T, 0), weights, device_zeros(dev, W, 0),
         mk())
 end
 
@@ -192,8 +195,9 @@ function _prepare_device_far_field!(far::_DeviceFarField{T}, cache::EwaldCache{T
     if length(far.src_x) != n_src
         far.src_x = device_zeros(dev, T, n_src)
         far.src_y = device_zeros(dev, T, n_src)
-        far.src_wx = device_zeros(dev, T, n_src)
-        far.src_wy = device_zeros(dev, T, n_src)
+        W = eltype(far.src_wx)
+        far.src_wx = device_zeros(dev, W, n_src)
+        far.src_wy = device_zeros(dev, W, n_src)
     end
     return coeff
 end
@@ -204,18 +208,20 @@ end
 @inline _device_far_field(far::_DeviceFarField, ::AbstractDevice, ::Type) = far
 @inline _device_far_field(ws, ::AbstractDevice, ::Type) = ws.far
 
-# ── KA workspace (CPU-backend packing buffers) ───────────────────
-# Bundles the CPU packing buffers and device arrays for one packed problem size.
-# Used by the CPU KA velocity path, which exists to validate the KA kernels
-# against the scalar evaluator in tests; the GPU path packs from its device-
-# resident state instead.
+# ── KA workspace (host packing buffers + device arrays) ──────────
+# Bundles the host packing buffers and device arrays for one packed problem size.
+# The CPU KA velocity path packs the host contours into it each call; the
+# device-resident paths (GPU included) pack from their device state instead and
+# reuse only its device segment/velocity buffers.
 
-mutable struct _GPUWorkspace{T, DA<:AbstractVector{T}, DMA<:AbstractMatrix{T}}
+mutable struct _GPUWorkspace{T, DA<:AbstractVector{T}, DMA<:AbstractMatrix{T},
+                             VDA<:AbstractVector{SVector{2,T}}}
     # CPU packing buffers (filled each call, then copied to device)
     cpu_ax::Vector{T}; cpu_ay::Vector{T}
     cpu_bx::Vector{T}; cpu_by::Vector{T}
     cpu_pv::Vector{T}
     cpu_ka::Vector{T}; cpu_kb::Vector{T}
+    cpu_wrap::Vector{SVector{2,T}}
     cpu_tx::Vector{T}; cpu_ty::Vector{T}
     # Device arrays — parameterized so field access is type-stable
     # (Vector{T} on CPU, CuVector{T} on GPU via the CUDA extension).
@@ -223,10 +229,11 @@ mutable struct _GPUWorkspace{T, DA<:AbstractVector{T}, DMA<:AbstractMatrix{T}}
     dev_bx::DA; dev_by::DA
     dev_pv::DA
     dev_ka::DA; dev_kb::DA
+    dev_wrap::VDA
     dev_tx::DA; dev_ty::DA
     dev_vel_x::DA; dev_vel_y::DA
     # Periodic Ewald far field, reused across RK stages.
-    far::_DeviceFarField{T, DA, DMA}
+    far::_DeviceFarField{T, DA, DMA, DA}
     # CPU copy-back buffers
     cpu_vx::Vector{T}; cpu_vy::Vector{T}
     n::Int
@@ -240,16 +247,19 @@ function _create_gpu_workspace(dev::AbstractDevice, ::Type{T}, N::Int) where {T}
     DA = typeof(da)
     far = _DeviceFarField(dev, T)
     DMA = typeof(far.empty)
-    _GPUWorkspace{T, DA, DMA}(
+    wraps = device_zeros(dev, SVector{2,T}, N)
+    _GPUWorkspace{T, DA, DMA, typeof(wraps)}(
         Vector{T}(undef, N), Vector{T}(undef, N),  # cpu_ax, cpu_ay
         Vector{T}(undef, N), Vector{T}(undef, N),  # cpu_bx, cpu_by
         Vector{T}(undef, N),                        # cpu_pv
         Vector{T}(undef, N), Vector{T}(undef, N),  # cpu_ka, cpu_kb
+        Vector{SVector{2,T}}(undef, N),             # cpu_wrap
         Vector{T}(undef, N), Vector{T}(undef, N),  # cpu_tx, cpu_ty
         da, device_zeros(dev, T, N),                # dev_ax, dev_ay
         device_zeros(dev, T, N), device_zeros(dev, T, N),  # dev_bx, dev_by
         device_zeros(dev, T, N),                            # dev_pv
         device_zeros(dev, T, N), device_zeros(dev, T, N),  # dev_ka, dev_kb
+        wraps,                                               # dev_wrap
         device_zeros(dev, T, N), device_zeros(dev, T, N),  # dev_tx, dev_ty
         device_zeros(dev, T, N), device_zeros(dev, T, N),  # dev_vel_x, dev_vel_y
         far,                                                # far
@@ -264,16 +274,17 @@ end
 # (`mode_vx`/`mode_vy`). Reusing it across RK stages avoids reallocating 13 device
 # arrays every modal-velocity evaluation (≥4×/RK4 step). Owned by ExecutionWorkspace and retrieved by `_get_multilayer_workspace`.
 mutable struct _MultilayerWorkspace{T, DA<:AbstractVector{T}, DMA<:AbstractMatrix{T},
-                                    VDA<:AbstractVector{SVector{2,T}}}
-    ax::DA; ay::DA; bx::DA; by::DA; pv::DA; ka::DA; kb::DA  # 7 segment buffers
+                                    VDA<:AbstractVector{SVector{2,T}}, WA<:AbstractVector}
+    ax::DA; ay::DA; bx::DA; by::DA; pv::WA; ka::DA; kb::DA
+    wrap::VDA
     tx::DA; ty::DA                                          # concatenated targets
-    mode_vx::DA; mode_vy::DA                                # per-mode velocity scratch
-    vel_x::DA; vel_y::DA                                    # accumulated flat output
+    mode_vx::WA; mode_vy::WA                                # per-mode velocity scratch
+    vel_x::WA; vel_y::WA                                    # accumulated flat output
     flat_vel::VDA                                            # packed device output for host API
     host_flat::Vector{SVector{2,T}}                          # reusable device-to-host target
     # Periodic Ewald far field; its coefficients are re-uploaded only when the
     # modal loop switches caches.
-    far::_DeviceFarField{T, DA, DMA}
+    far::_DeviceFarField{T, DA, DMA, WA}
     n::Int
 end
 
@@ -282,15 +293,20 @@ function _create_multilayer_workspace(dev::AbstractDevice, ::Type{T}, total::Int
     # concrete and type-stable (Vector{T} on CPU, CuVector{T} on GPU).
     da = device_zeros(dev, T, total)
     DA = typeof(da)
-    far = _DeviceFarField(dev, T)
+    W = _velocity_sum_type(T)
+    far = _DeviceFarField(dev, T, W)
     DMA = typeof(far.empty)
     mk() = device_zeros(dev, T, total)
     flat_vel = device_zeros(dev, SVector{2,T}, total)
     VDA = typeof(flat_vel)
-    _MultilayerWorkspace{T, DA, DMA, VDA}(da, mk(), mk(), mk(), mk(), mk(), mk(),
-                                          mk(), mk(), mk(), mk(), mk(), mk(),
-                                          flat_vel, Vector{SVector{2,T}}(undef, total),
-                                          far, total)
+    wide() = device_zeros(dev, W, total)
+    vx = wide()
+    _MultilayerWorkspace{T, DA, DMA, VDA, typeof(vx)}(
+        da, mk(), mk(), mk(), wide(), mk(), mk(),
+        device_zeros(dev, SVector{2,T}, total),
+        mk(), mk(), vx, wide(), wide(), wide(),
+        flat_vel, Vector{SVector{2,T}}(undef, total),
+        far, total)
 end
 
 # In-place segment packing into a reused workspace's device buffers (avoids the
@@ -301,10 +317,10 @@ function _state_segment_data!(ws::_GPUWorkspace{T}, state::DeviceContourState{T}
                               dev::AbstractDevice, pv_scale::T=one(T)) where {T}
     N = _device_state_nnodes(state)
     seg = SegmentData(ws.dev_ax, ws.dev_ay, ws.dev_bx, ws.dev_by,
-                      ws.dev_pv, ws.dev_ka, ws.dev_kb)
+                      ws.dev_pv, ws.dev_ka, ws.dev_kb, ws.dev_wrap)
     N == 0 && return seg
     @_ka_launch dev N _state_segment_data_kernel!(
-        ws.dev_ax, ws.dev_ay, ws.dev_bx, ws.dev_by, ws.dev_pv, ws.dev_ka, ws.dev_kb,
+        ws.dev_ax, ws.dev_ay, ws.dev_bx, ws.dev_by, ws.dev_pv, ws.dev_ka, ws.dev_kb, ws.dev_wrap,
         state.x, state.y, state.pv, state.wrapx, state.wrapy,
         state.offsets, state.lengths, state.corners,
         state.contour_of_node, state.local_index, pv_scale, N)
@@ -316,8 +332,9 @@ end
                                             seg::SegmentData,
                                             dev::AbstractDevice,
                                             args...)
-    # Common launch wrapper used by all single-layer velocity kernels. Keeping
-    # launch/synchronize logic here avoids subtle backend differences elsewhere.
+    # Common launch wrapper used by all single-layer velocity kernels: one
+    # place that fixes the argument order and the `ndrange`. It does not
+    # synchronize; the later host copy of the velocities does.
     @_ka_launch dev length(target_x) kernel_builder(vel_x, vel_y, target_x, target_y,
                                                     seg.ax, seg.ay, seg.bx, seg.by,
                                                     seg.pv, seg.ka, seg.kb, args...,
@@ -339,17 +356,18 @@ function pack_segments(prob::ContourProblem{K,D,T}, dev::AbstractDevice) where {
     pv_vec = Vector{T}(undef, N)
     ka = Vector{T}(undef, N)
     kb = Vector{T}(undef, N)
-    _fill_segment_bufs!(ax, ay, bx, by, pv_vec, ka, kb, prob)
+    wrap = Vector{SVector{2,T}}(undef, N)
+    _fill_segment_bufs!(ax, ay, bx, by, pv_vec, ka, kb, wrap, prob)
     SegmentData(
         to_device(dev, ax), to_device(dev, ay),
         to_device(dev, bx), to_device(dev, by),
         to_device(dev, pv_vec),
-        to_device(dev, ka), to_device(dev, kb)
+        to_device(dev, ka), to_device(dev, kb), to_device(dev, wrap)
     )
 end
 
 # Shared logic for filling CPU segment buffers.
-function _fill_segment_bufs!(ax, ay, bx, by, pv_vec, ka, kb, prob)
+function _fill_segment_bufs!(ax, ay, bx, by, pv_vec, ka, kb, wrap, prob)
     # Packing is intentionally CPU-side: contour objects are ragged and pointer
     # rich, while device kernels expect flat SoA arrays with one entry per
     # source segment.
@@ -362,6 +380,7 @@ function _fill_segment_bufs!(ax, ay, bx, by, pv_vec, ka, kb, prob)
             for j in 1:nc
                 ax[idx] = c.nodes[j][1]; ay[idx] = c.nodes[j][2]
                 bx[idx] = c.nodes[j][1]; by[idx] = c.nodes[j][2]
+                wrap[idx] = zero(c.wrap)
                 pv_vec[idx] = c.pv
                 ka[idx] = zero(eltype(ka)); kb[idx] = zero(eltype(kb))
                 idx += 1
@@ -371,7 +390,8 @@ function _fill_segment_bufs!(ax, ay, bx, by, pv_vec, ka, kb, prob)
             κj = κ_first
             for j in 1:nc
                 a = c.nodes[j]
-                b = next_node(c, j)
+                b = c.nodes[j == nc ? 1 : j + 1]
+                wrap[idx] = j == nc ? c.wrap : zero(c.wrap)
                 κnext = j == nc ? κ_first : _signed_node_curvature(c, j + 1)
                 ax[idx] = a[1]; ay[idx] = a[2]
                 bx[idx] = b[1]; by[idx] = b[2]

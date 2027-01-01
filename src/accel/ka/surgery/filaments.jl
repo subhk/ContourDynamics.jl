@@ -1,4 +1,4 @@
-# Filament removal: flag contours below the area/aspect thresholds and
+# Filament removal: flag contours below the area/resolution thresholds and
 # stream-compact the survivors.
 
 # Node-parallel partials for the filament test: the signed-area cross term and
@@ -15,8 +15,8 @@
             li = local_index[g]
             nc = lengths[ci]
             off = offsets[ci]
-            ox = x[off]
-            oy = y[off]
+            ox = eltype(area_part)(x[off])
+            oy = eltype(area_part)(y[off])
             nx = li < nc ? x[g + 1] : x[off] + wrapx[ci]
             ny = li < nc ? y[g + 1] : y[off] + wrapy[ci]
             px = x[g] - ox
@@ -36,7 +36,7 @@ end
 @kernel function _mark_filament_contours_kernel!(remove, area2_scan, perim_scan,
                                                  corner_scan, wrapx, wrapy,
                                                  offsets, lengths, area_min, μ,
-                                                 ncontours)
+                                                 Δ_max, ncontours)
     ci = @index(Global)
     if ci <= ncontours
         nc = lengths[ci]
@@ -51,14 +51,20 @@ end
             @inbounds perimeter = perim_scan[last]
             @inbounds has_corner = !iszero(corner_scan[last])
 
-            area = abs(area2) / 2
+            # Round only the completed sum, just like vortex_area on CPU.
+            area = typeof(area_min)(abs(area2) / 2)
             drop = area < area_min
             if !drop && has_corner
                 if nc <= 4
                     drop = true
                 elseif μ > zero(μ)
-                    width = 2 * area / perimeter
-                    drop = area <= μ * μ || width < μ
+                    # Same bounded rules as the CPU `_is_corner_filament`:
+                    # below one μ-cell of area, too short to hold four nodes
+                    # at spacing μ, or a sub-μ-wide sliver short enough to be
+                    # remeshed to four nodes. Thinness alone never drops a
+                    # contour.
+                    drop = area <= μ * μ || perimeter < 4 * μ ||
+                           (perimeter < 4 * Δ_max && 2 * area < μ * perimeter)
                 end
             end
         end
@@ -73,7 +79,7 @@ function _device_filament_flags_buffer(flat::FlatContourTopology{T},
     remove = device_zeros(dev, UInt8, ncontours)
     ncontours == 0 && return remove
     total_nodes = _flat_nnodes(flat)
-    area_part = device_zeros(dev, T, total_nodes)
+    area_part = device_zeros(dev, promote_type(T, Float64), total_nodes)
     perim_part = device_zeros(dev, T, total_nodes)
     corner_part = device_zeros(dev, T, total_nodes)
     if total_nodes > 0
@@ -87,7 +93,8 @@ function _device_filament_flags_buffer(flat::FlatContourTopology{T},
         (+, +, max), dev)
     @_ka_launch dev ncontours _mark_filament_contours_kernel!(
         remove, area2_scan, perim_scan, corner_scan, flat.wrapx, flat.wrapy,
-        flat.offsets, flat.lengths, T(params.area_min), T(params.μ), ncontours)
+        flat.offsets, flat.lengths, T(params.area_min), T(params.μ),
+        T(params.Δ_max), ncontours)
     return remove
 end
 

@@ -73,19 +73,6 @@ function _segment_min_dist2(a1::SVector{2,T}, b1::SVector{2,T},
     return diff[1]^2 + diff[2]^2
 end
 
-function _point_segment_closest(p::SVector{2,T}, a::SVector{2,T}, b::SVector{2,T},
-                                domain::AbstractDomain=UnboundedDomain()) where {T}
-    # Return the squared distance from p to segment a-b and the closest point in
-    # the segment's original coordinate image. Periodic domains are handled by
-    # shifting the segment near the wrapped query point, then shifting back.
-    p_img = _wrap_query_pt(p, domain)
-    a_img, b_img = _shift_segment_to_image(a, b, p_img, domain)
-    shift = a_img - a
-    distance2, cx, cy = _flat_point_segment_closest(
-        p_img[1], p_img[2], a_img[1], a_img[2], b_img[1], b_img[2])
-    return distance2, SVector{2,T}(cx, cy) - shift
-end
-
 function _point_segment_dist2(p::SVector{2,T}, a::SVector{2,T}, b::SVector{2,T}) where {T}
     return _flat_point_segment_dist2(p[1], p[2], a[1], a[2], b[1], b[2])
 end
@@ -101,39 +88,28 @@ function _surgery_contact_distance2(a1::SVector{2,T}, b1::SVector{2,T},
                _point_segment_dist2(b2, a1, b1))
 end
 
+# A split always uses the original contour, even when another image is also
+# close. A merge returns the stitch in the first contour's coordinate frame.
 function _best_node_segment_contact(c1::PVContour{T}, i1::Int,
                                     c2::PVContour{T}, i2::Int,
-                                    domain::AbstractDomain=UnboundedDomain()) where {T}
-    # Choose which endpoint becomes the stitch node. The boolean in the return
-    # value says whether the endpoint came from c1; seg_idx is the segment on the
-    # other contour where the stitch node must be inserted.
-    n1 = nnodes(c1)
-    n2 = nnodes(c2)
-    i1_end = mod1(i1 + 1, n1)
-    i2_end = mod1(i2 + 1, n2)
+                                    domain::AbstractDomain=UnboundedDomain(),
+                                    cutoff2=T(Inf)) where {T}
+    shift = c1 === c2 ? zero(SVector{2,T}) : _periodic_merge_shift(c1, i1, c2, i2, domain)
+    return _best_node_segment_contact(c1, i1, c2, i2, shift, cutoff2)
+end
 
-    best_d2 = typemax(T)
-    best = (true, i1, i2, c1.nodes[i1])
-
-    a2 = c2.nodes[i2]
-    b2 = next_node(c2, i2)
-    for node_idx in (i1, i1_end)
-        d2, _ = _point_segment_closest(c1.nodes[node_idx], a2, b2, domain)
-        if d2 < best_d2
-            best_d2 = d2
-            best = (true, node_idx, i2, c1.nodes[node_idx])
-        end
-    end
-
+function _best_node_segment_contact(c1::PVContour{T}, i1::Int,
+                                    c2::PVContour{T}, i2::Int, shift::SVector{2,T},
+                                    cutoff2=T(Inf)) where {T}
     a1 = c1.nodes[i1]
     b1 = next_node(c1, i1)
-    for node_idx in (i2, i2_end)
-        d2, _ = _point_segment_closest(c2.nodes[node_idx], a1, b1, domain)
-        if d2 < best_d2
-            best_d2 = d2
-            best = (false, node_idx, i1, c2.nodes[node_idx])
-        end
-    end
-
-    return best
+    a2 = c2.nodes[i2] + shift
+    b2 = next_node(c2, i2) + shift
+    endpoint = _flat_stitch_endpoint(a1[1], a1[2], b1[1], b1[2],
+                                     a2[1], a2[2], b2[1], b2[2], cutoff2)
+    iszero(endpoint) && return nothing
+    endpoint == 1 && return true, i1, i2, a1
+    endpoint == 2 && return true, mod1(i1 + 1, nnodes(c1)), i2, b1
+    endpoint == 3 && return false, i2, i1, a2
+    return false, mod1(i2 + 1, nnodes(c2)), i1, b2
 end

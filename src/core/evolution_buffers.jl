@@ -53,20 +53,19 @@ end
             refx, refy = _unwrapped_centroid_core(
                 li -> (x[off + li - 1], y[off + li - 1]), Int(n), Lx2, Ly2)
 
-            wrapped_x = refx - Lx2 * floor((refx + Lx) / Lx2)
-            wrapped_y = refy - Ly2 * floor((refy + Ly) / Ly2)
-            shiftx[ci] = wrapped_x - refx
-            shifty[ci] = wrapped_y - refy
+            # Keep the reference itself until the node-local subtraction.
+            shiftx[ci] = refx
+            shifty[ci] = refy
         end
     end
 end
 
-@kernel function _apply_state_shifts_ka!(x, y, shiftx, shifty, contour_of_node, total_nodes)
+@kernel function _apply_state_shifts_ka!(x, y, shiftx, shifty, contour_of_node, Lx, Ly, total_nodes)
     i = @index(Global)
     if i <= total_nodes
         ci = contour_of_node[i]
-        x[i] += shiftx[ci]
-        y[i] += shifty[ci]
+        x[i] = _recenter_coordinate(x[i], shiftx[ci], Lx)
+        y[i] = _recenter_coordinate(y[i], shifty[ci], Ly)
     end
 end
 
@@ -257,7 +256,8 @@ function _wrap_state_nodes!(state::DeviceContourState{T},
     N = _device_state_nnodes(state)
     N == 0 && return state
     _ka_stepper_update!(dev, _apply_state_shifts_ka!, N,
-                        state.x, state.y, shiftx, shifty, state.contour_of_node, N)
+                        state.x, state.y, shiftx, shifty, state.contour_of_node,
+                        domain.Lx, domain.Ly, N)
     return state
 end
 

@@ -118,28 +118,75 @@ end
     return nothing
 end
 
-# Splitting parameter for `n_fourier` modes and `n_images` image rings. Both
+# Most Fourier modes kept along one axis when the mode count is scaled up for
+# an elongated domain. Past it the tables stay bounded and the truncation
+# warning of `_ewald_wavenumbers` reports the loss of accuracy.
+const _EWALD_MAX_AXIS_MODES = 1024
+
+# Fourier modes along an axis of half-width `L`: `n_fourier` along the short
+# axis of the domain and proportionally more along the long one, so that both
+# axes are cut at the same wavenumber π n_fourier / L_min. With equal counts
+# the long axis would stop at a wavenumber smaller by the aspect ratio, while
+# the image block is sized by the short axis: the default truncation then
+# loses accuracy on elongated domains (1e-6 at 1:16).
+function _ewald_axis_modes(n_fourier::Int, L::T, L_min::T) where {T}
+    L == L_min && return n_fourier
+    scaled = ceil(Int, n_fourier * Float64(L / L_min) * (1 - 8 * eps(Float64)))
+    return max(n_fourier, min(scaled, _EWALD_MAX_AXIS_MODES))
+end
+
+# Smallest wavenumber left out of the Fourier table and edge of the image
+# block: what the two truncations of the Ewald sums are measured against.
+function _ewald_truncation_scales(Lx::T, Ly::T, nx::Int, ny::Int,
+                                  n_images::Int) where {T}
+    k_omitted = min(T(π) * (nx + 1) / Lx, T(π) * (ny + 1) / Ly)
+    block = (2 * n_images + 1) * min(Lx, Ly)
+    return k_omitted, block
+end
+
+# Splitting parameter for `nx` × `ny` modes and `n_images` image rings. Both
 # sums stop where their Gaussian factor falls below e^{-cutoff}: the largest α
 # whose first omitted Fourier mode k does keeps the real-space sums as short
 # as the Fourier table allows (their reach is √cutoff/α). When the image block
 # cannot reach that far (few images, or high precision), α instead balances
 # the two truncation errors, e^{-α²R²} = e^{-k²/4α²} at the block edge R.
-function _ewald_alpha(Lx::T, Ly::T, n_fourier::Int, n_images::Int) where {T}
-    k_omitted = T(π) * (n_fourier + 1) / max(Lx, Ly)
-    block = (2 * n_images + 1) * min(Lx, Ly)
+function _ewald_alpha(Lx::T, Ly::T, nx::Int, ny::Int, n_images::Int) where {T}
+    k_omitted, block = _ewald_truncation_scales(Lx, Ly, nx, ny, n_images)
     return max(k_omitted / (2 * sqrt(_ewald_real_cutoff(T))),
                sqrt(k_omitted / (2 * block)))
+end
+
+# When α has to balance the two truncations, both leave a relative error of
+# about e^{-kR/2} (k the first omitted wavenumber, R the image-block edge).
+# Warn once if that is above rounding (double-precision rounding at most: the
+# default truncation is not meant to reach eps of extended-precision types).
+function _warn_ewald_truncation(Lx::T, Ly::T, nx::Int, ny::Int, n_fourier::Int,
+                                n_images::Int) where {T}
+    k_omitted, block = _ewald_truncation_scales(Lx, Ly, nx, ny, n_images)
+    exponent = Float64(k_omitted * block / 2)
+    target = min(-log(Float64(eps(T))), -log(eps(Float64)))
+    if exponent < target
+        @warn "Ewald truncation n_fourier=$n_fourier, n_images=$n_images cannot reach " *
+              "rounding accuracy on the periodic domain with half-widths ($Lx, $Ly): " *
+              "expected relative truncation error ≈ $(round(exp(-exponent); sigdigits=2)). " *
+              "Increase n_fourier and/or n_images with setup_ewald_cache!." maxlog=1
+    end
+    return nothing
 end
 
 # Shared Ewald setup: splitting parameter, Fourier wavenumbers, and domain area.
 function _ewald_wavenumbers(domain::PeriodicDomain{T}, n_fourier::Int,
                             n_images::Int) where {T}
     Lx, Ly = domain.Lx, domain.Ly
-    α = _ewald_alpha(Lx, Ly, n_fourier, n_images)
+    L_min = min(Lx, Ly)
+    nx = _ewald_axis_modes(n_fourier, Lx, L_min)
+    ny = _ewald_axis_modes(n_fourier, Ly, L_min)
+    α = _ewald_alpha(Lx, Ly, nx, ny, n_images)
+    _warn_ewald_truncation(Lx, Ly, nx, ny, n_fourier, n_images)
     # `2π * m` would contaminate extended-precision types with a Float64
     # product, so convert π to T before touching the integer index.
-    kx = [T(π) * m / Lx for m in -n_fourier:n_fourier]
-    ky = [T(π) * n / Ly for n in -n_fourier:n_fourier]
+    kx = [T(π) * m / Lx for m in -nx:nx]
+    ky = [T(π) * n / Ly for n in -ny:ny]
     area = 4 * Lx * Ly
     return α, kx, ky, area
 end
@@ -178,20 +225,26 @@ Precompute Fourier-space coefficients for Ewald summation. The Euler and SQG
 caches differ only in the coefficient formulas; the QG cache additionally
 carries the QG correction table (see its method).
 
+`n_fourier` is the number of Fourier modes along the shorter axis of the
+domain. The longer axis carries proportionally more (`n_fourier·L_max/L_min`,
+at most $(_EWALD_MAX_AXIS_MODES)), so both axes are cut at the same wavenumber
+and the default truncation holds its accuracy on elongated domains; a square
+domain has `n_fourier` modes along each axis.
+
 The splitting parameter `α` is chosen from the truncation: the largest value
 whose first omitted Fourier mode is negligible at the working precision, so
 more Fourier modes make the real-space image sums shorter-ranged. If the
 `n_images` block cannot then keep the real-space truncation equally small, `α`
-balances the two truncation errors instead.
+balances the two truncation errors instead; a one-time warning reports a
+truncation that leaves an error above rounding.
 """
 function build_ewald_cache(domain::PeriodicDomain{T},
                            kernel::Union{EulerKernel, SQGKernel{T}};
                            n_fourier::Int=16, n_images::Int=2) where {T}
     _validate_ewald_truncation(n_fourier, n_images)
     α, kx, ky, area = _ewald_wavenumbers(domain, n_fourier, n_images)
-    nk = length(kx)
-    fourier_coeffs = zeros(T, nk, nk)
-    energy_coeffs = zeros(T, nk, nk)
+    fourier_coeffs = zeros(T, length(kx), length(ky))
+    energy_coeffs = zeros(T, length(kx), length(ky))
     for (mi, kxi) in enumerate(kx)
         for (ni, kyi) in enumerate(ky)
             k2 = kxi^2 + kyi^2
@@ -225,10 +278,9 @@ function build_ewald_cache(domain::PeriodicDomain{T}, kernel::QGKernel{T};
     _validate_ewald_truncation(n_fourier, n_images)
     kappa2 = one(T) / kernel.Ld^2
     α, kx, ky, area = _ewald_wavenumbers(domain, n_fourier, n_images)
-    nk = length(kx)
-    fourier_coeffs = zeros(T, nk, nk)
-    corr_coeffs = zeros(T, nk, nk)
-    energy_coeffs = zeros(T, nk, nk)
+    fourier_coeffs = zeros(T, length(kx), length(ky))
+    corr_coeffs = zeros(T, length(kx), length(ky))
+    energy_coeffs = zeros(T, length(kx), length(ky))
     for (mi, kxi) in enumerate(kx)
         for (ni, kyi) in enumerate(ky)
             k2 = kxi^2 + kyi^2
@@ -243,18 +295,13 @@ function build_ewald_cache(domain::PeriodicDomain{T}, kernel::QGKernel{T};
     return EwaldCache(α, kx, ky, fourier_coeffs, n_images, corr_coeffs, energy_coeffs)
 end
 
-# Cache storage — keyed by (Lx, Ly, kernel_type, Ld) tuples with snapped values.
-# Values are snapped to a canonical grid (1024 ULPs) so that near-identical
-# domain parameters from different arithmetic paths share the same cache entry.
+# Fourier phases and modal differences depend on the exact parameters.
+# Nearby domains and deformation radii need separate cache entries.
 # FIFO eviction via _ewald_key_order vectors: oldest entries evicted first.
 #
 # NOTE: These are module-level globals shared across all problems and threads.
 # clear_ewald_cache!() affects ALL concurrent simulations.  Tests should call
 # it in a setup block to avoid cache pollution between test cases.
-@inline function _snap(x::T) where {T<:AbstractFloat}
-    e = T(1024) * eps(x)
-    return round(x / e) * e
-end
 const _EwaldCacheKey{T} = Tuple{T, T, DataType, T}  # (Lx, Ly, kernel_type, Ld)
 const _ewald_caches_f64 = Dict{_EwaldCacheKey{Float64}, EwaldCache{Float64}}()
 const _ewald_caches_f32 = Dict{_EwaldCacheKey{Float32}, EwaldCache{Float32}}()
@@ -294,13 +341,13 @@ function _store_ewald_cache!(caches::AbstractDict, order::AbstractVector, key, c
 end
 
 function _cache_key(domain::PeriodicDomain{T}, ::EulerKernel) where {T}
-    (_snap(domain.Lx), _snap(domain.Ly), EulerKernel, zero(T))::_EwaldCacheKey{T}
+    (domain.Lx, domain.Ly, EulerKernel, zero(T))::_EwaldCacheKey{T}
 end
 function _cache_key(domain::PeriodicDomain{T}, k::QGKernel{T}) where {T}
-    (_snap(domain.Lx), _snap(domain.Ly), QGKernel{T}, _snap(k.Ld))::_EwaldCacheKey{T}
+    (domain.Lx, domain.Ly, QGKernel{T}, k.Ld)::_EwaldCacheKey{T}
 end
 function _cache_key(domain::PeriodicDomain{T}, k::SQGKernel{T}) where {T}
-    (_snap(domain.Lx), _snap(domain.Ly), SQGKernel{T}, _snap(k.δ))::_EwaldCacheKey{T}
+    (domain.Lx, domain.Ly, SQGKernel{T}, k.δ)::_EwaldCacheKey{T}
 end
 
 _ewald_cache_dict(::Type{Float64}) = _ewald_caches_f64
@@ -395,7 +442,10 @@ end
 Pre-build and store an Ewald cache with custom parameters.  Call this before
 `evolve!` to override the default `n_fourier=16`, `n_images=2`.  The cached
 result is used automatically by all subsequent velocity computations on
-the same domain/kernel combination.
+the same domain/kernel combination. `n_fourier` counts the modes along the
+shorter domain axis (see [`build_ewald_cache`](@ref)); a truncation that
+cannot reach rounding accuracy for the domain is reported by a one-time
+warning.
 
 For `QGKernel` the stored cache carries both the Euler periodic coefficients
 and the QG correction coefficients (see [`build_ewald_cache`](@ref)), and an

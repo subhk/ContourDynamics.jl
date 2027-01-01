@@ -8,7 +8,14 @@ Parameters controlling contour surgery.
 - `δ`: proximity threshold for detecting close contour segments.
 - `μ`: minimum target segment length for remeshing.
 - `Δ_max`: maximum target segment length for remeshing.
-- `area_min`: minimum enclosed area; contours smaller than this are removed.
+- `area_min`: minimum enclosed area; closed contours smaller than this are
+  removed. Contours carrying a labelled surgery corner are also removed when
+  they are below the remeshing resolution, whatever `area_min` is: four or
+  fewer nodes, area at most `μ^2`, perimeter below `4μ`, or mean width below
+  `μ` with perimeter below `4Δ_max`. Longer thin contours are kept. A closed
+  contour without a corner label is kept whenever its area is at least
+  `area_min`, even below the remeshing resolution (perimeter under `4μ`):
+  surgery does not label corners on such a contour.
 - `n_surgery`: number of time-steps between surgery passes.
 
 `δ`, `μ`, and `Δ_max` use the same length units as the contour coordinates.

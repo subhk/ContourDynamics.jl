@@ -19,3 +19,32 @@
            dsx + η′ * nx,
            dsy + η′ * ny
 end
+
+# Weight applied to the cubic bulge of a segment of chord length `e` during
+# remeshing. The cubic correction is a small-angle expansion in e·κ and assumes
+# the input already meets the remeshing target, i.e. e ≤ Δ_max. A coarse input
+# polygon can carry an edge many times longer than Δ_max next to a sharp vertex;
+# its three-point curvature then describes the corner, not the edge, and the
+# bulge (which grows like e²κ) throws the new nodes far off the edge. Such an
+# edge is resampled as the straight line the input describes: the weight is 1
+# up to Δ_max (so every contour that meets its spacing target is unaffected) and
+# tapers linearly to 0 at 2Δ_max, which keeps node positions continuous in `e`.
+@inline function _remesh_cubic_bulge_weight(e::T, Δ_max::T) where {T}
+    return clamp(T(2) - e / Δ_max, zero(T), one(T))
+end
+
+# Point on a segment for node redistribution: the shared cubic with its bulge
+# limited by `_remesh_cubic_bulge_weight`. Host and device remeshing both call
+# this, so they place nodes identically.
+@inline function _remesh_cubic_point_scalar(ax::T, ay::T, bx::T, by::T,
+                                            κa::T, κb::T, p::T, Δ_max::T) where {T}
+    dx = bx - ax
+    dy = by - ay
+    e = sqrt(dx * dx + dy * dy)
+    # The chord length has units. A short but resolved Float32 chord still
+    # needs distinct interpolated nodes when its target spacing is smaller.
+    iszero(e) && return ax, ay
+    w = _remesh_cubic_bulge_weight(e, Δ_max)
+    sx, sy, _, _ = _cubic_point_tangent_scalar(ax, ay, bx, by, w * κa, w * κb, p)
+    return sx, sy
+end

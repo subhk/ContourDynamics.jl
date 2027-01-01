@@ -11,7 +11,8 @@ function _energy_contour_pair_euler_periodic(ci::PVContour{T}, cj::PVContour{T},
     Φ = rv -> _periodic_energy_potential_scalar(
         rv[1], rv[2], zero(T), cache.α, domain.Lx, domain.Ly, cache.n_images,
         cache.dkx, cache.dky, cache.fourier_cos, energy_table)
-    return _energy_contour_pair(ci, cj, Φ; _partial=_partial)
+    potential = _PeriodicEnergyPotential(_EulerPanelPotential(), SVector(2domain.Lx, 2domain.Ly), Φ)
+    return _energy_contour_pair(ci, cj, potential; _partial)
 end
 
 function _energy_contour_pair_qg_periodic(ci::PVContour{T}, cj::PVContour{T},
@@ -25,7 +26,8 @@ function _energy_contour_pair_qg_periodic(ci::PVContour{T}, cj::PVContour{T},
     Φ = rv -> _periodic_energy_potential_scalar(
         rv[1], rv[2], one(T) / (Ld * Ld), cache.α, domain.Lx, domain.Ly,
         cache.n_images, cache.dkx, cache.dky, cache.fourier_cos, energy_table)
-    return _energy_contour_pair(ci, cj, Φ; _partial=_partial)
+    qg = _PeriodicEnergyPotential(_QGEnergyPotential(Ld), SVector(2domain.Lx, 2domain.Ly), Φ)
+    return _energy_contour_pair(ci, cj, qg; _partial=_partial)
 end
 
 function _energy_contour_pair_sqg_periodic(ci::PVContour{T}, cj::PVContour{T},
@@ -40,5 +42,6 @@ function _energy_contour_pair_sqg_periodic(ci::PVContour{T}, cj::PVContour{T},
     Φ = rv -> _sqg_periodic_energy_potential_scalar(
         rv[1], rv[2], cache.α, domain.Lx, domain.Ly, δ, cache.n_images,
         cache.dkx, cache.dky, energy_table)
-    return _energy_contour_pair(ci, cj, Φ; _partial=_partial)
+    potential = _PeriodicEnergyPotential(_SQGEnergyPotential(δ), SVector(2domain.Lx, 2domain.Ly), Φ)
+    return _energy_contour_pair(ci, cj, potential; _partial)
 end

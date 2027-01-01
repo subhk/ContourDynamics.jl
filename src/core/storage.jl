@@ -1,12 +1,59 @@
 # The storage object is the single authority for geometry and topology.
 abstract type _AbstractContourStorage end
-struct _HostContourStorage{C} <: _AbstractContourStorage
-    data::C
+# A stable identity for per-trajectory snapshots in the ODE extension. The
+# vector itself changes contents (and thus its hash) during a surgery pass.
+mutable struct _HostContourStorage{C} <: _AbstractContourStorage
+    const data::C
 end
 struct _DeviceContourStorage{S} <: _AbstractContourStorage
     data::S
 end
-_storage(data, ::CPU) = _HostContourStorage(data)
+# A reshape may give independent array objects the same backing memory.
+# Vectors and BitVectors each have one data ID. Empty vectors can share
+# a sentinel allocation, but only identical objects alias on resize.
+_contour_buffer_id(a) = isempty(a) ? objectid(a) : only(Base.dataids(a))
+
+# RK stages scatter into each contour in turn. A repeated buffer would make
+# the last writer move all of its aliases. Copy only the affected entries
+# and their containing vector, leaving independent inputs borrowed as usual.
+function _independent_contours(cs::Vector{<:PVContour}, seen)
+    id = _contour_buffer_id(cs)
+    result = id in seen ? copy(cs) : cs
+    push!(seen, id)
+    for (i, c) in pairs(cs)
+        nodes, corners = _contour_buffer_id(c.nodes), _contour_buffer_id(c.corners)
+        if nodes in seen || corners in seen
+            result === cs && (result = copy(cs))
+            result[i] = PVContour(copy(c.nodes), c.pv, c.wrap, copy(c.corners))
+        else
+            push!(seen, nodes, corners)
+        end
+    end
+    return result
+end
+
+_problem_storage(cs, dev, kernel) = _storage(cs, dev)
+
+function _problem_storage(cs, ::CPU, kernel::BetaPlaneQGKernel)
+    # A live front may come directly from the kernel, even via a reshape.
+    # Reserve the frozen arrays first so only aliased live data gets copied.
+    reference = kernel.reference_contours
+    seen = Set{UInt}((_contour_buffer_id(reference),))
+    for c in reference
+        push!(seen, _contour_buffer_id(c.nodes), _contour_buffer_id(c.corners))
+    end
+    return _HostContourStorage(_independent_contours(cs, seen))
+end
+
+function _storage(cs::Vector{<:PVContour}, ::CPU)
+    length(cs) <= 1 && return _HostContourStorage(cs)
+    return _HostContourStorage(_independent_contours(cs, Set{UInt}()))
+end
+
+function _storage(layers::Tuple, ::CPU)
+    seen = Set{UInt}()
+    return _HostContourStorage(map(cs -> _independent_contours(cs, seen), layers))
+end
 _storage(data::Vector{PVContour{T}}, dev::GPU) where {T} =
     _DeviceContourStorage(DeviceContourState(data, dev))
 _storage(data::Tuple, dev::GPU) =

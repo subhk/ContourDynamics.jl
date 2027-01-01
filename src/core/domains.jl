@@ -11,6 +11,15 @@ PeriodicDomain(L::T) where {T<:AbstractFloat} = PeriodicDomain(L, L)
 """Identity wrap for unbounded domains — returns the point unchanged."""
 @inline wrap_node(p::SVector{2,T}, ::UnboundedDomain) where {T} = p
 
+# Reduce before adding small local offsets. In particular, x + L can lose
+# both the half-period and the offset after a large lattice translation.
+@inline function _periodic_coordinate(x, L)
+    -L <= x < L && return x
+    period = 2L
+    r = rem(x, period)
+    return r < -L ? r + period : r >= L ? r - period : r
+end
+
 """
     wrap_node(p, domain::PeriodicDomain)
 
@@ -18,10 +27,8 @@ Wrap point `p` into the fundamental domain `[-Lx, Lx) × [-Ly, Ly)`.
 """
 @inline function wrap_node(p::SVector{2,Tp}, domain::PeriodicDomain{Td}) where {Tp, Td}
     T = promote_type(Tp, Td)
-    Lx2, Ly2 = 2 * domain.Lx, 2 * domain.Ly
-    x = p[1] - Lx2 * floor((p[1] + domain.Lx) / Lx2)
-    y = p[2] - Ly2 * floor((p[2] + domain.Ly) / Ly2)
-    SVector{2,T}(x, y)
+    return SVector(_periodic_coordinate(T(p[1]), T(domain.Lx)),
+                   _periodic_coordinate(T(p[2]), T(domain.Ly)))
 end
 
 """
@@ -29,7 +36,7 @@ end
 
 Area-weighted centroid of `nodes` computed on minimum-image-unwrapped
 coordinates (anchored at the first node), falling back to the node mean for
-degenerate (near-zero-area) contours.
+degenerate contours or an implausible centroid outside the unwrapped bounds.
 
 Unwrapping first makes this robust to contours stored straddling a periodic
 seam, where a raw centroid is meaningless (e.g. nodes at x = -L+ε and x = L-ε
@@ -65,7 +72,7 @@ end
     cy = zero(T)
     sx = zero(T)
     sy = zero(T)
-    scale = zero(T)
+    xmin = xmax = ymin = ymax = zero(T)
     
     @inbounds for i in 1:n
         xi, yi = getnode(i)
@@ -84,14 +91,29 @@ end
         cy += (uiy + ujy) * cross
         sx += uix
         sy += uiy
-        scale = max(scale, abs(uix), abs(uiy))
+        xmin, xmax = min(xmin, uix), max(xmax, uix)
+        ymin, ymax = min(ymin, uiy), max(ymax, uiy)
     end
+    scale = max(-xmin, xmax, -ymin, ymax)
     area2_tolerance = T(2) * eps(T) * T(n) * scale * scale
-    if n < 3 || abs(area2) <= area2_tolerance
-        return p0x + sx / n, p0y + sy / n
+    if n >= 3 && abs(area2) > area2_tolerance
+        inv3A2 = one(T) / (T(3) * area2)
+        rx, ry = cx * inv3A2, cy * inv3A2
+        # A wide patch can fold across itself in the first node's image.
+        # Dividing by its cancelling signed area can send the reference
+        # many periods away and erase the polygon when applying the shift.
+        if xmin <= rx <= xmax && ymin <= ry <= ymax
+            return p0x + rx, p0y + ry
+        end
     end
-    inv3A2 = one(T) / (T(3) * area2)
-    return p0x + cx * inv3A2, p0y + cy * inv3A2
+    return p0x + sx / n, p0y + sy / n
+end
+
+# Store a reference rather than a potentially unrepresentable shift. For
+# distant images subtract it first, preserving the displacement of each node.
+@inline function _recenter_coordinate(x, ref, L)
+    -L <= ref < L && return x
+    return (x - ref) + _periodic_coordinate(ref, L)
 end
 
 """
@@ -111,11 +133,14 @@ end
 # contour by one uniform lattice translation.
 function _wrap_contours!(contours, domain::PeriodicDomain)
     for c in contours
-        is_spanning(c) && continue
-        shift = contour_periodic_shift(c, domain)
-        iszero(shift) && continue
+        (is_spanning(c) || isempty(c.nodes)) && continue
+        ref = _periodic_reference_point(c.nodes, domain)
+        Lx, Ly = domain.Lx, domain.Ly
+        -Lx <= ref[1] < Lx && -Ly <= ref[2] < Ly && continue
         @inbounds for i in eachindex(c.nodes)
-            c.nodes[i] += shift
+            x, y = c.nodes[i]
+            c.nodes[i] = SVector(_recenter_coordinate(x, ref[1], Lx),
+                                 _recenter_coordinate(y, ref[2], Ly))
         end
     end
     return contours

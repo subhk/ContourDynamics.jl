@@ -29,9 +29,15 @@ SurgeryParams
 Problem
 ```
 
-The high-level `Problem(; T=...)` constructor keeps matching-precision contour
-vectors by identity. If contour or layer inputs use a different floating-point
-type, it copies and converts their nodes, PV, wrap, and corner data to `T` before
+CPU problems borrow independent, matching-precision contour vectors. If two
+contours share their nodes or corner flags, the constructor copies the repeated
+storage and its containing vector so both contours can evolve independently.
+This also applies across layers and to distinct vectors that share backing
+memory after a reshape. The first occurrence still uses the original storage.
+Use `contours(prob)` to access the live geometry.
+
+When the input precision differs from `T`, the high-level `Problem(; T=...)`
+constructor copies and converts the nodes, PV, wrap, and corner data before
 constructing the contour problem and time-stepper.
 
 ### `Problem` keyword reference

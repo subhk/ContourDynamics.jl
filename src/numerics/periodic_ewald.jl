@@ -30,10 +30,16 @@ const _QG_EWALD_X_MAX = 4
 @inline _ewald_real_cutoff(::Type{T}) where {T} = -log(eps(T)) + 5
 
 # Indices p of the images r - 2Lp that can lie within `reach` of the origin
-# (along one axis), clipped to the configured block -n_images:n_images.
+# (along one axis). A segment is shifted by its midpoint, but a sample on
+# a long or winding panel can still be several periods away. Centre the
+# configured real-space block at that sample's nearest image. Keep the
+# original indices so singular subtraction refers to exactly the same image.
 @inline function _ewald_image_range(r::T, L::T, reach::T, n_images::Int) where {T}
-    lo = clamp((r - reach) / (2 * L), T(-n_images), T(n_images + 1))
-    hi = clamp((r + reach) / (2 * L), T(-n_images - 1), T(n_images))
+    center = abs(r) > L && n_images > 0 ? round(r / (2 * L)) : zero(T)
+    first = center - T(n_images)
+    last = center + T(n_images)
+    lo = clamp((r - reach) / (2 * L), first, last + one(T))
+    hi = clamp((r + reach) / (2 * L), first - one(T), last)
     return ceil(Int, lo):floor(Int, hi)
 end
 
@@ -182,7 +188,7 @@ end
     nx = _qg_direct_image_count(kappa, Lx)
     ny = _qg_direct_image_count(kappa, Ly)
     r2 = rx * rx + ry * ry
-    center = if r2 < eps(T)^2
+    center = if iszero(r2)
         log(2 * Ld) - T(Base.MathConstants.eulergamma)
     else
         r = sqrt(r2)

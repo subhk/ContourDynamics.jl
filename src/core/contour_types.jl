@@ -7,6 +7,8 @@ A node-based contour carrying a potential-vorticity jump `pv`.
 `nodes` is the ordered list of material contour nodes. For contours that span a
 periodic domain, `wrap` gives the shift vector that closes the final segment
 back to `nodes[1]`; it defaults to zero for ordinary closed contours.
+A spanning contour in a problem requires at least two nodes and a wrap
+of whole domain periods along each axis.
 
 The optional `corners` vector marks Dritschel surgery corner nodes.  Corners are
 fixed during corner-aware remeshing and are introduced when surgery merges or

@@ -66,9 +66,10 @@ using the QG Green's function G(r) = K₀(r/Ld) / (2π).
 The contour dynamics velocity is:
   v_seg = (1/(2π)) ∫₀¹ K₀(|x-P(t)|/Ld) ds dt
 
-Uses singular subtraction: the log singularity in K₀ is handled analytically
-(matching the Euler kernel), and the smooth remainder [K₀(r/Ld) + log(r)]
-is integrated with 5-point Gauss-Legendre quadrature.
+Near a short segment the Euler antiderivative handles the logarithm in K₀
+and five-point Gauss–Legendre rules integrate the smooth remainder. Near
+segments longer than `Ld` the solver integrates K₀ directly in units of
+`Ld` with points concentrated near the target projection.
 """
 function segment_velocity(kernel::QGKernel{T}, domain::UnboundedDomain,
                            x::SVector{2,T}, a::SVector{2,T}, b::SVector{2,T}) where {T}
